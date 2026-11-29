@@ -19,6 +19,7 @@ mod http;
 mod network;
 mod progress;
 mod vanguard;
+mod voice_log;
 mod windows;
 mod zapret;
 
@@ -33,6 +34,7 @@ const HELP_RU: &str = "Riot Fix — проверка прямого подклю
   riot-fix.exe --apply    Применить исправления из консоли
   riot-fix.exe --dry-run  Проверить Zapret и сеть без записи файлов
   riot-fix.exe --check    Проверить HTTPS к Riot Client Config без изменений
+  riot-fix.exe --voice-log    Проверить ошибки голоса в журнале VALORANT
   riot-fix.exe --voice-check  Проверить маршрут голосового чата
   riot-fix.exe --voice-fix    Временно изменить адрес голосового чата
   riot-fix.exe --voice-reset  Отменить изменение адреса голосового чата
@@ -50,6 +52,7 @@ Usage:
   riot-fix.exe --apply        Apply repairs from the console
   riot-fix.exe --dry-run      Check Zapret and the network without writing files
   riot-fix.exe --check        Check HTTPS access to Riot Client Config
+  riot-fix.exe --voice-log    Check voice errors in the VALORANT log
   riot-fix.exe --voice-check  Check the voice chat route
   riot-fix.exe --voice-fix    Temporarily override the voice chat address
   riot-fix.exe --voice-reset  Remove the voice chat address override
@@ -67,6 +70,7 @@ enum Mode {
     DryRun,
     Check,
     Help,
+    VoiceLog,
     VoiceCheck,
     VoiceFix,
     VoiceReset,
@@ -91,6 +95,7 @@ impl Options {
                 Some("--gui") => Mode::Gui,
                 Some("--apply") => Mode::Apply,
                 Some("--dry-run") => Mode::DryRun,
+                Some("--voice-log") => Mode::VoiceLog,
                 Some("--voice-check") => Mode::VoiceCheck,
                 Some("--voice-fix") => Mode::VoiceFix,
                 Some("--voice-reset") => Mode::VoiceReset,
@@ -239,6 +244,7 @@ fn main() -> ExitCode {
             ));
             u8::from(!network::check_config()) * 2
         }
+        Mode::VoiceLog => voice_log::check(),
         Mode::VoiceCheck | Mode::VoiceFix | Mode::VoiceReset => voice(options.mode),
         Mode::RestartClient => match client::restart() {
             Ok(()) => 0,

@@ -106,6 +106,7 @@ enum Action {
     Scan,
     Apply,
     Restart,
+    VoiceLog,
     VoiceCheck,
     VoiceFix,
     VoiceReset,
@@ -118,6 +119,7 @@ impl Action {
             Self::Scan => "--dry-run",
             Self::Apply => "--apply",
             Self::Restart => "--restart-client",
+            Self::VoiceLog => "--voice-log",
             Self::VoiceCheck => "--voice-check",
             Self::VoiceFix => "--voice-fix",
             Self::VoiceReset => "--voice-reset",
@@ -596,6 +598,10 @@ impl App {
             ),
         ];
         let voice = [
+            (
+                Action::VoiceLog,
+                self.t("Проверить ошибки войса", "Check voice errors"),
+            ),
             (
                 Action::VoiceCheck,
                 self.t("Проверить голосовой маршрут", "Check voice route"),
