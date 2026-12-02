@@ -39,6 +39,7 @@ const HELP_RU: &str = "Riot Fix — проверка прямого подклю
   riot-fix.exe --voice-fix    Временно изменить адрес голосового чата
   riot-fix.exe --voice-reset  Отменить изменение адреса голосового чата
   riot-fix.exe --restart-client  Перезапустить Riot Client
+  riot-fix.exe --fix-download  Переподключить загрузку VALORANT к CDN
   riot-fix.exe --help     Показать справку
 
 Добавьте --zapret-dir <path> для проверки конкретной установки Zapret.
@@ -57,6 +58,7 @@ Usage:
   riot-fix.exe --voice-fix    Temporarily override the voice chat address
   riot-fix.exe --voice-reset  Remove the voice chat address override
   riot-fix.exe --restart-client  Restart Riot Client
+  riot-fix.exe --fix-download  Reconnect VALORANT downloads to the CDN
   riot-fix.exe --help         Show help
 
 Use --zapret-dir <path> to check a specific Zapret installation.
@@ -75,6 +77,7 @@ enum Mode {
     VoiceFix,
     VoiceReset,
     RestartClient,
+    FixDownload,
 }
 
 struct Options {
@@ -100,6 +103,7 @@ impl Options {
                 Some("--voice-fix") => Mode::VoiceFix,
                 Some("--voice-reset") => Mode::VoiceReset,
                 Some("--restart-client") => Mode::RestartClient,
+                Some("--fix-download") => Mode::FixDownload,
                 Some("--check") => Mode::Check,
                 Some("--help" | "-h") => Mode::Help,
                 Some("--zapret-dir") => {
@@ -246,17 +250,19 @@ fn main() -> ExitCode {
         }
         Mode::VoiceLog => voice_log::check(),
         Mode::VoiceCheck | Mode::VoiceFix | Mode::VoiceReset => voice(options.mode),
-        Mode::RestartClient => match client::restart() {
-            Ok(()) => 0,
-            Err(error) => {
-                localized!(
-                    eprintln,
-                    "Не удалось перезапустить Riot Client: {error}",
-                    "Could not restart Riot Client: {error}"
-                );
-                1
+        Mode::RestartClient | Mode::FixDownload => {
+            match client::restart(options.mode == Mode::FixDownload) {
+                Ok(()) => 0,
+                Err(error) => {
+                    localized!(
+                        eprintln,
+                        "Не удалось перезапустить Riot Client: {error}",
+                        "Could not restart Riot Client: {error}"
+                    );
+                    1
+                }
             }
-        },
+        }
         Mode::Help => unreachable!(),
     };
     pause(options.pause && writes);

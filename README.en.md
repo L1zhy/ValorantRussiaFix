@@ -14,12 +14,16 @@ If Riot Client opens to a blank gray window, close the game and click **Restart 
 
 Applying changes requires administrator rights. The tool can change Zapret settings and the Windows `hosts` file. When it replaces an existing file, it saves a backup beside it. To undo a change, restore the corresponding backup. Restoring `hosts` requires administrator rights.
 
+If a VALORANT update downloads slowly, click **Fix download speed** under **Connection**. Riot Fix restarts the client and opens VALORANT so the patcher reconnects to the CDN. Downloaded files are kept.
+
 ## Command line
 
 - `riot-fix.exe --check` checks access to the Riot Client Config API.
 - `riot-fix.exe --dry-run` finds Zapret installations and checks the network without writing files.
 - `riot-fix.exe --help` lists all commands.
 - `riot-fix.exe --restart-client` runs the same restart and connection check from the command line.
+
+- `riot-fix.exe --fix-download` reconnects VALORANT downloads to the CDN.
 
 Add `--lang en` or `--lang ru` to choose the console language.
 

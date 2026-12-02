@@ -107,11 +107,11 @@ pub fn start(executable: &Path, valorant: bool) -> io::Result<Child> {
     command.spawn()
 }
 
-pub fn restart() -> io::Result<()> {
+pub fn restart(valorant: bool) -> io::Result<()> {
     let executable = executable()?;
     stop(&executable)?;
     let started = SystemTime::now();
-    let mut service = start(&executable, false)?;
+    let mut service = start(&executable, valorant)?;
     let electron = executable.with_file_name(r"RiotClientElectron\Riot Client.exe");
     if !electron.is_file() {
         return Ok(());

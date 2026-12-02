@@ -106,6 +106,7 @@ enum Action {
     Scan,
     Apply,
     Restart,
+    FixDownload,
     VoiceLog,
     VoiceCheck,
     VoiceFix,
@@ -119,6 +120,7 @@ impl Action {
             Self::Scan => "--dry-run",
             Self::Apply => "--apply",
             Self::Restart => "--restart-client",
+            Self::FixDownload => "--fix-download",
             Self::VoiceLog => "--voice-log",
             Self::VoiceCheck => "--voice-check",
             Self::VoiceFix => "--voice-fix",
@@ -596,6 +598,10 @@ impl App {
                 Action::Restart,
                 self.t("Перезапустить Riot Client", "Restart Riot Client"),
             ),
+            (
+                Action::FixDownload,
+                self.t("Исправить скорость скачивания", "Fix download speed"),
+            ),
         ];
         let voice = [
             (
@@ -638,7 +644,14 @@ impl App {
             for &(action, caption) in actions {
                 let button = egui::Button::new(RichText::new(caption).size(13.5))
                     .min_size(egui::vec2(ui.available_width(), 32.0));
-                if ui.add_enabled(self.worker.is_none(), button).clicked() {
+                let mut response = ui.add_enabled(self.worker.is_none(), button);
+                if matches!(action, Action::FixDownload) {
+                    response = response.on_hover_text(self.t(
+                        "Перезапускает Riot Client и открывает VALORANT, чтобы патчер заново подключился к CDN.",
+                        "Restarts Riot Client and opens VALORANT so the patcher reconnects to the CDN.",
+                    ));
+                }
+                if response.clicked() {
                     self.tool(ui.ctx(), action, caption);
                 }
             }
