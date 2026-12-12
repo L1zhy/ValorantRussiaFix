@@ -68,6 +68,10 @@ pub enum Resource {
     RiotRepair,
     RiotVoice,
     RiotVanguard,
+    RiotVal,
+    RiotVan5001,
+    SoundSettings,
+    MicSettings,
     AppReleases,
 }
 
@@ -91,9 +95,24 @@ pub fn open_resource(resource: Resource) -> std::io::Result<()> {
             "https://support.riotgames.com/ru-ru/riot/performance/vanguard-error-codes",
             "https://support.riotgames.com/en-us/riot/performance/vanguard-error-codes",
         ),
+        Resource::RiotVal => text(
+            "https://support.riotgames.com/ru-ru/valorant/performance/error-codes-and-solutions-in-valorant",
+            "https://support.riotgames.com/en-us/valorant/performance/error-codes-and-solutions-in-valorant",
+        ),
+        Resource::RiotVan5001 => text(
+            "https://support.riotgames.com/ru-ru/riot/performance/error-van-5001",
+            "https://support.riotgames.com/en-us/riot/performance/error-van-5001",
+        ),
+        Resource::SoundSettings => "ms-settings:sound",
+        Resource::MicSettings => "ms-settings:privacy-microphone",
         Resource::AppReleases => crate::app_update::RELEASES,
     };
-    crate::windows::open_https(url)
+    crate::windows::open_uri(url)
+}
+
+#[cfg(windows)]
+pub fn pick_folder() -> std::io::Result<Option<std::path::PathBuf>> {
+    crate::windows::pick_profile_folder()
 }
 
 #[cfg(test)]

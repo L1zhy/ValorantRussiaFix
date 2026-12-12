@@ -1,7 +1,9 @@
 use crate::{
     app_update::{self, Release},
     diagnostics::{self, ConnectionResult, Resource},
-    vanguard, voice_log,
+    net_repair::{self, Scope},
+    vanguard::{self, ServiceState},
+    voice_log, zapret_profile,
 };
 use eframe::egui::{
     self, Align, Atom, Button, Color32, FontData, FontFamily, FontId, Frame, Layout, RichText,
@@ -28,7 +30,7 @@ pub fn run(language: Option<&str>) -> io::Result<()> {
         "Riot Fix",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([820.0, 568.0])
+                .with_inner_size([820.0, 643.0])
                 .with_min_inner_size([360.0, 420.0]),
             centered: true,
             ..Default::default()
@@ -146,7 +148,7 @@ impl Topic {
         match self {
             Self::Connection => Report::Connection(diagnostics::check_connection()),
             Self::Voice => Report::Voice(voice_log::summary().map_err(|error| error.kind())),
-            Self::Vanguard => Report::Version(vanguard::local_version()),
+            Self::Vanguard => Report::Version(vanguard::local_version(), vanguard::service_state()),
         }
     }
 
@@ -187,7 +189,7 @@ impl Topic {
 enum Report {
     Connection(ConnectionResult),
     Voice(Result<String, io::ErrorKind>),
-    Version(Option<String>),
+    Version(Option<String>, ServiceState),
     Failed,
 }
 
@@ -204,7 +206,53 @@ enum Update {
     },
 }
 
+enum Step {
+    Closed,
+    Menu,
+    Flush,
+    Hosts(net_repair::Preview),
+    Choose,
+    Profile(zapret_profile::Preview),
+    UndoHosts,
+    UndoProfile,
+    Done(Notice),
+    Error(String),
+    Van,
+}
+
+enum Notice {
+    Dns,
+    Network { refreshed: bool, undo: bool },
+    Profile { undo: bool },
+}
+
+enum Finished {
+    Folder(Option<PathBuf>),
+    LocalPlan(zapret_profile::Preview),
+    NetworkPlan(net_repair::Preview),
+    Flushed,
+    Hosts(net_repair::Receipt),
+    RevertedHosts(bool),
+    Profile(zapret_profile::Receipt),
+    RevertedProfile,
+}
+
+fn show_path(ui: &mut Ui, path: &std::path::Path) {
+    ui.add(
+        egui::Label::new(RichText::new(path.to_string_lossy()).monospace().size(13.5))
+            .wrap()
+            .selectable(true),
+    );
+}
+
 struct App {
+    step: Step,
+    repair_job: Option<Job<Result<Finished, String>>>,
+    host_backups: Vec<net_repair::Receipt>,
+    profile_backups: Vec<zapret_profile::Receipt>,
+    folder: String,
+    reveal_step: bool,
+
     ru: bool,
     topic: Topic,
     report: Option<Report>,
@@ -220,6 +268,12 @@ impl App {
     fn new(ru: bool) -> Self {
         Self {
             ru,
+            step: Step::Closed,
+            repair_job: None,
+            host_backups: Vec::new(),
+            profile_backups: Vec::new(),
+            folder: String::new(),
+            reveal_step: false,
             topic: Topic::Connection,
             report: None,
             diagnosis: None,
@@ -236,7 +290,9 @@ impl App {
     }
 
     fn select(&mut self, topic: Topic) {
-        if self.topic != topic && self.diagnosis.is_none() {
+        if self.topic != topic && !self.busy() {
+            self.step = Step::Closed;
+            self.reveal_step = false;
             self.topic = topic;
             self.report = None;
             self.link_failed = false;
@@ -244,10 +300,14 @@ impl App {
     }
 
     fn diagnose(&mut self, ctx: &egui::Context) {
-        if self.diagnosis.is_some() {
+        if self.busy() {
             return;
         }
         let topic = self.topic;
+        if !matches!(self.step, Step::Van) {
+            self.step = Step::Closed;
+        }
+        self.reveal_step = false;
         self.report = None;
         self.link_failed = false;
         self.diagnosis = Some(Job::start(ctx, self.ru, move || topic.check()));
@@ -296,6 +356,22 @@ impl App {
         {
             self.diagnosis = None;
             self.report = Some(result);
+            if self.scope().is_some() {
+                self.step = Step::Menu;
+            }
+        }
+        if let Some(job) = &self.repair_job
+            && let Some(result) = job.poll(
+                ctx,
+                Err(self
+                    .t(
+                        "Операция прервана. Проверь состояние перед повтором.",
+                        "Operation interrupted. Check the current state before retrying.",
+                    )
+                    .to_owned()),
+            )
+        {
+            self.accept_result(result);
         }
         let downloading = matches!(self.update, Update::Downloading);
         if let Some(job) = &self.release_job
@@ -339,7 +415,7 @@ impl App {
                 ));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(self.diagnosis.is_none(), |ui| {
+                ui.add_enabled_ui(!self.busy(), |ui| {
                     ui.spacing_mut().button_padding.y = 5.;
                     let before = self.ru;
                     egui::ComboBox::from_id_salt("language")
@@ -350,8 +426,12 @@ impl App {
                             ui.selectable_value(&mut self.ru, false, "English");
                         });
                     // Never relabel a localized log summary as another language.
-                    if before != self.ru && matches!(self.report, Some(Report::Voice(Ok(_)))) {
-                        self.report = None;
+                    if before != self.ru {
+                        self.step = Step::Closed;
+                        self.reveal_step = false;
+                        if matches!(self.report, Some(Report::Voice(Ok(_)))) {
+                            self.report = None;
+                        }
                     }
                 });
             });
@@ -359,7 +439,7 @@ impl App {
     }
 
     fn topics(&mut self, ui: &mut Ui) {
-        let wide = ui.available_width() >= 553.0;
+        let wide = ui.available_width() >= 610.0;
         let size = if wide {
             (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.
         } else {
@@ -370,7 +450,7 @@ impl App {
         } else {
             Layout::top_down(Align::Min)
         };
-        let ready = self.diagnosis.is_none();
+        let ready = !self.busy();
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 42.), layout, |ui| {
             if !ready {
                 ui.disable();
@@ -380,7 +460,7 @@ impl App {
                 let name = match topic {
                     Topic::Connection => self.t("Подключение", "Connection"),
                     Topic::Voice => self.t("Голосовой чат", "Voice chat"),
-                    Topic::Vanguard => "Vanguard",
+                    Topic::Vanguard => self.t("Запуск и Vanguard", "Launch & Vanguard"),
                 };
                 let color = if selected { MINT } else { MUTED };
                 let id = ui.next_auto_id();
@@ -431,10 +511,10 @@ impl App {
                     MUTED,
                 ),
                 Topic::Vanguard => (
-                    t("Нужно ли обновление?", "Do you need an update?"),
+                    t("Игра не запускается?", "Game won’t launch?"),
                     t(
-                        "Если в Riot Client доступна кнопка «Играть» и нет ошибки, ничего делать не нужно. Здесь можно посмотреть версию файла на ПК.",
-                        "If Riot Client shows Play and no error, there’s nothing to do here. You can check the local file version below.",
+                        "Если в Riot Client есть «Играть» и нет ошибки, ничего менять не нужно. Здесь можно проверить службу и версию файла без установки.",
+                        "If Riot Client shows Play with no errors, no action is needed. You can check the service and local file version without installing anything.",
                     ),
                     MUTED,
                 ),
@@ -466,8 +546,8 @@ impl App {
             Some(Report::Voice(Ok(_))) => (
                 t("Что записано в журнале", "What the log shows"),
                 t(
-                    "В игре открой «Настройки» → «Аудио» → «Голосовой чат» и включи «Кольцевую проверку».",
-                    "In VALORANT, go to Settings → Audio → Voice Chat and turn on Loopback Test.",
+                    "В игре открой «Настройки» / «Аудио» / «Голосовой чат» и включи «Кольцевую проверку».",
+                    "In VALORANT, go to Settings / Audio / Voice Chat and turn on Loopback Test.",
                 ),
                 MUTED,
             ),
@@ -487,7 +567,7 @@ impl App {
                 ),
                 WARN,
             ),
-            Some(Report::Version(Some(_))) => (
+            Some(Report::Version(Some(_), _)) => (
                 t("Версия файла Vanguard", "Vanguard file version"),
                 t(
                     "Это версия на твоём ПК. Нужна ли установка, определяет Riot Client. Riot Fix не скачивает и не устанавливает Vanguard.",
@@ -495,7 +575,7 @@ impl App {
                 ),
                 MUTED,
             ),
-            Some(Report::Version(None)) => (
+            Some(Report::Version(None, _)) => (
                 t("Версия не определена", "Version unknown"),
                 t(
                     "Это не признак ошибки. Ориентируйся на сообщение в Riot Client. Если игра запускается, ничего менять не нужно.",
@@ -521,7 +601,7 @@ impl App {
         match self.topic {
             Topic::Connection => self.t("Проверить связь", "Check connection"),
             Topic::Voice => self.t("Проверить журнал", "Check log"),
-            Topic::Vanguard => self.t("Узнать версию", "Check local version"),
+            Topic::Vanguard => self.t("Проверить Vanguard", "Check Vanguard"),
         }
     }
 
@@ -586,8 +666,11 @@ impl App {
             ui.add_space(1.);
             ui.label(display(title, if compact { 23. } else { 29. }));
             match &self.report {
-                Some(Report::Version(Some(version))) => {
-                    ui.label(RichText::new(version).monospace().size(20.).color(MINT));
+                Some(Report::Version(version, service)) => {
+                    if let Some(version) = version {
+                        ui.label(RichText::new(version).monospace().size(20.).color(MINT));
+                    }
+                    ui.label(muted(self.service_text(service)));
                 }
                 Some(Report::Connection(ConnectionResult::HttpStatus(code))) => {
                     ui.label(
@@ -615,12 +698,22 @@ impl App {
             ui.add(egui::Label::new(muted(body)).wrap());
             ui.add_space(14.);
             ui.set_width(width);
-            if self.diagnosis.is_none() {
+            if !self.busy() {
                 ui.horizontal_wrapped(|ui| {
-                    let button = Button::new(display(self.action(), 15.5).color(BG))
-                        .min_size(vec2(181., 43.))
-                        .fill(MINT)
-                        .corner_radius(10);
+                    let confirming = match &self.step {
+                        Step::Flush | Step::UndoHosts | Step::UndoProfile => true,
+                        Step::Hosts(plan) => plan.count > 0,
+                        Step::Profile(plan) => plan.count > 0,
+                        _ => false,
+                    };
+                    let button = Button::new(display(self.action(), 15.5).color(if confirming {
+                        INK
+                    } else {
+                        BG
+                    }))
+                    .min_size(vec2(181., 43.))
+                    .fill(if confirming { SHELF } else { MINT })
+                    .corner_radius(10);
                     let response = ui.add(button);
                     if response.hovered() || response.has_focus() {
                         ui.painter().rect_stroke(
@@ -640,12 +733,13 @@ impl App {
                         Topic::Voice => {
                             (self.t("Помощь с чатом", "Voice help"), Resource::RiotVoice)
                         }
-                        Topic::Vanguard => (
-                            self.t("Помощь Riot", "Vanguard help"),
-                            Resource::RiotVanguard,
-                        ),
+                        Topic::Vanguard => {
+                            (self.t("Справка Riot", "Riot help"), Resource::RiotVanguard)
+                        }
                     };
-                    self.link(ui, label, resource);
+                    if self.topic != Topic::Vanguard {
+                        self.link(ui, label, resource);
+                    }
                     if matches!(self.report, Some(Report::Connection(_))) {
                         self.link(
                             ui,
@@ -654,6 +748,602 @@ impl App {
                         );
                     }
                 });
+            }
+        });
+    }
+
+    fn open_tools(&mut self, step: Step) {
+        if self.busy() {
+            return;
+        }
+        self.reveal_step = !matches!(step, Step::Closed);
+        self.step = step;
+        self.link_failed = false;
+    }
+
+    fn busy(&self) -> bool {
+        self.diagnosis.is_some() || self.repair_job.is_some()
+    }
+
+    // Only the explicit preview/confirmation controls below can start a repair.
+    // Preview tokens, paths, receipts and the GitHub updater never share a worker.
+    fn start_repair(
+        &mut self,
+        ctx: &egui::Context,
+        task: impl FnOnce() -> Result<Finished, String> + Send + 'static,
+    ) {
+        if self.busy() {
+            return;
+        }
+        self.step = Step::Menu;
+        self.repair_job = Some(Job::start(ctx, self.ru, task));
+    }
+
+    fn accept_result(&mut self, outcome: Result<Finished, String>) {
+        self.repair_job = None;
+        self.step = match outcome {
+            Err(error) => Step::Error(error),
+            Ok(Finished::NetworkPlan(plan)) if self.scope() == Some(plan.scope) => {
+                Step::Hosts(plan)
+            }
+            Ok(Finished::LocalPlan(plan)) if self.topic == Topic::Connection => Step::Profile(plan),
+            Ok(Finished::Folder(Some(path))) => {
+                if let Some(path) = path.to_str() {
+                    self.folder = path.to_owned();
+                    Step::Choose
+                } else {
+                    Step::Error(
+                        self.t(
+                            "Не удалось прочитать путь к папке.",
+                            "Couldn’t read this folder path.",
+                        )
+                        .to_owned(),
+                    )
+                }
+            }
+            Ok(Finished::Folder(None)) => Step::Choose,
+            Ok(Finished::Flushed) => {
+                self.report = None;
+                Step::Done(Notice::Dns)
+            }
+            Ok(Finished::Hosts(receipt)) => {
+                self.report = None;
+                let refreshed = receipt.dns_flushed;
+                self.host_backups.push(receipt);
+                Step::Done(Notice::Network {
+                    refreshed,
+                    undo: false,
+                })
+            }
+            Ok(Finished::RevertedHosts(refreshed)) => {
+                self.report = None;
+                self.host_backups.pop();
+                Step::Done(Notice::Network {
+                    refreshed,
+                    undo: true,
+                })
+            }
+            Ok(Finished::Profile(receipt)) => {
+                self.report = None;
+                self.profile_backups.push(receipt);
+                Step::Done(Notice::Profile { undo: false })
+            }
+            Ok(Finished::RevertedProfile) => {
+                self.report = None;
+                self.profile_backups.pop();
+                Step::Done(Notice::Profile { undo: true })
+            }
+            _ => Step::Menu,
+        };
+        self.reveal_step = true;
+    }
+
+    fn scope(&self) -> Option<Scope> {
+        match self.topic {
+            Topic::Connection => Some(Scope::Connection),
+            Topic::Voice => Some(Scope::Voice),
+            Topic::Vanguard => None,
+        }
+    }
+
+    fn confirm(&mut self, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        let current = self.scope();
+        match &self.step {
+            Step::Flush if current.is_some() => {
+                self.start_repair(ctx, || net_repair::flush_dns().map(|()| Finished::Flushed));
+            }
+            Step::Hosts(plan) if current == Some(plan.scope) && plan.count != 0 => {
+                let plan = plan.clone();
+                self.start_repair(ctx, move || net_repair::apply(&plan).map(Finished::Hosts));
+            }
+            Step::Profile(plan) if current == Some(Scope::Connection) && plan.count != 0 => {
+                let plan = plan.clone();
+                self.start_repair(ctx, move || {
+                    zapret_profile::apply(&plan).map(Finished::Profile)
+                });
+            }
+            Step::UndoHosts => {
+                if let Some(receipt) = self.host_backups.last().cloned()
+                    && Some(receipt.scope) == current
+                {
+                    self.start_repair(ctx, move || {
+                        net_repair::undo(&receipt).map(Finished::RevertedHosts)
+                    });
+                }
+            }
+            Step::UndoProfile if current == Some(Scope::Connection) => {
+                if let Some(receipt) = self.profile_backups.last().cloned() {
+                    self.start_repair(ctx, move || {
+                        zapret_profile::undo(&receipt).map(|()| Finished::RevertedProfile)
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn service_text(&self, service: &ServiceState) -> &'static str {
+        match service {
+            ServiceState::Running => self.t("Служба vgc запущена. Это не проверка входа в игру.", "The vgc service is running. This does not test sign-in."),
+            ServiceState::Stopped => self.t("Служба vgc остановлена. Она может запускаться по запросу; сам по себе этот статус не означает ошибку.", "The vgc service is stopped. It can start on demand; this alone does not establish a fault."),
+            ServiceState::Paused => self.t("Служба vgc приостановлена. Этот статус не определяет, требуется ли обновление.", "The vgc service is paused. This status does not indicate whether an update is needed."),
+            ServiceState::Transitional => self.t("Служба vgc меняет состояние. Проверь ещё раз позже.", "The vgc service is changing state. Check again later."),
+            ServiceState::Missing => self.t("Служба vgc не найдена. Если игра не запускается, следуй подсказкам Riot Client.", "The vgc service was not found. If the game won’t start, follow Riot Client’s prompts."),
+            ServiceState::Unavailable => self.t("Статус службы vgc недоступен. Это не признак устаревшей версии.", "The vgc service status is unavailable. This does not mean an update is needed."),
+        }
+    }
+
+    fn launch_help(&mut self, ui: &mut Ui) {
+        let ru = self.ru;
+        let t = move |a, b| if ru { a } else { b };
+        let expanded = matches!(self.step, Step::Van);
+        let title = if expanded {
+            t("VAN 5001   −", "VAN 5001   −")
+        } else {
+            t("Вижу ошибку VAN 5001   +", "I see VAN 5001   +")
+        };
+        let response = ui.add_enabled(
+            !self.busy(),
+            Button::new(display(title, 15.).color(MINT)).min_size(vec2(ui.available_width(), 39.)),
+        );
+        if self.reveal_step {
+            response.scroll_to_me(Some(Align::TOP));
+            self.reveal_step = false;
+        }
+        if response.clicked() {
+            self.open_tools(if expanded { Step::Closed } else { Step::Van });
+        }
+        if expanded {
+            ui.label(muted(t(
+                "Только для полного кода VAN 5001. Возможен сбой подключения или запуска Vanguard. Закрой VALORANT и выйди из Riot Client через значок в трее. Проверь интернет, затем открой клиент и игру снова. Если код повторяется, открой инструкцию Riot.",
+                "Only for the full VAN 5001 code. This may indicate a connection or Vanguard initialization issue. Close VALORANT and exit Riot Client from the system tray. Check your connection, then reopen the client and game. If the code returns, use Riot’s guide.",
+            )));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.busy(),
+                        Button::new(t("Проверить связь с Riot", "Check Riot connection")),
+                    )
+                    .clicked()
+                {
+                    self.select(Topic::Connection);
+                    self.diagnose(ui.ctx());
+                }
+                self.link(
+                    ui,
+                    t("Инструкция VAN 5001", "VAN 5001 guide"),
+                    Resource::RiotVan5001,
+                );
+            });
+            ui.separator();
+        }
+        ui.label(muted(t(
+            "Файлы игры: Riot Client / профиль / Настройки / VALORANT / Исправить. Для другого кода выбери его префикс ниже.",
+            "Game files: Riot Client / profile / Settings / VALORANT / Repair. For a different code, choose its prefix below.",
+        )));
+        ui.horizontal_wrapped(|ui| {
+            self.link(ui, t("Ремонт игры", "Game repair"), Resource::RiotRepair);
+            self.link(ui, t("Коды VAL", "VAL codes"), Resource::RiotVal);
+            self.link(ui, t("Коды VAN", "VAN codes"), Resource::RiotVanguard);
+        });
+    }
+
+    fn confirmation(&mut self, ui: &mut Ui, label: &'static str) {
+        ui.label(muted(self.t(
+            "Перед применением закрой игру и Riot Client.",
+            "Close the game and Riot Client before applying changes.",
+        )));
+        ui.horizontal_wrapped(|ui| {
+            let yes = Button::new(display(label, 15.).color(BG))
+                .fill(MINT)
+                .corner_radius(8)
+                .min_size(vec2(100., 39.));
+            if ui.add(yes).clicked() {
+                self.confirm(ui.ctx());
+            }
+            if ui.button(self.t("Отмена", "Cancel")).clicked() {
+                self.open_tools(Step::Menu);
+            }
+        });
+    }
+
+    fn backup_rows(&mut self, ui: &mut Ui) {
+        let ru = self.ru;
+        let t = move |a, b| if ru { a } else { b };
+        if let Some(receipt) = self.host_backups.last() {
+            ui.separator();
+            let voice = receipt.scope == Scope::Voice;
+            ui.label(display(
+                if voice {
+                    t("Копия hosts • голос", "Hosts backup • voice")
+                } else {
+                    t("Копия hosts • подключение", "Hosts backup • connection")
+                },
+                15.,
+            ));
+            show_path(ui, &receipt.backup);
+            if Some(receipt.scope) == self.scope() {
+                if ui
+                    .button(t("Откатить hosts…", "Undo hosts change…"))
+                    .clicked()
+                {
+                    self.open_tools(Step::UndoHosts);
+                }
+            } else {
+                ui.label(muted(if voice {
+                    t(
+                        "Последняя правка в разделе «Голосовой чат». Откат доступен там.",
+                        "Your last hosts edit was for Voice chat. Undo it in that tab.",
+                    )
+                } else {
+                    t(
+                        "Последняя правка в разделе «Подключение». Откат доступен там.",
+                        "Your last hosts edit was for Connection. Undo it in that tab.",
+                    )
+                }));
+            }
+        }
+        if self.topic == Topic::Connection
+            && let Some(receipt) = self.profile_backups.last()
+        {
+            ui.separator();
+            ui.label(display(t("Копия списка Zapret", "Zapret list backup"), 15.));
+            show_path(ui, &receipt.backup);
+            if ui
+                .button(t("Откатить список…", "Undo list change…"))
+                .clicked()
+            {
+                self.open_tools(Step::UndoProfile);
+            }
+        }
+    }
+
+    fn repair_content(&mut self, ui: &mut Ui, scope: Scope) {
+        let ru = self.ru;
+        let t = move |a, b| if ru { a } else { b };
+        let voice = scope == Scope::Voice;
+        match &self.step {
+            Step::Flush => {
+                ui.label(muted(t(
+                    "Очистим кэш DNS для всей Windows. Это может помочь при устаревших адресах. DNS-серверы и файлы не изменятся. Кэш заполнится заново; Windows может запросить права администратора.",
+                    "Clear the Windows-wide DNS cache to remove stale addresses. DNS servers and files stay unchanged. The cache refills automatically. Windows may request administrator permission.",
+                )));
+                self.confirmation(ui, t("Очистить кэш DNS", "Clear DNS cache"));
+            }
+            Step::Hosts(plan) => {
+                if plan.count == 0 {
+                    ui.label(muted(if voice {
+                        t(
+                            "В hosts нет старого адреса чата от Riot Fix.",
+                            "No old Riot Fix voice entry found in hosts.",
+                        )
+                    } else {
+                        t(
+                            "В hosts нет старых сетевых записей Riot Fix.",
+                            "No old Riot Fix network entries found in hosts.",
+                        )
+                    }));
+                } else {
+                    ui.label(display(
+                        format!(
+                            "{}: {}",
+                            t("Строк к удалению из hosts", "Hosts entries to remove"),
+                            plan.count
+                        ),
+                        16.,
+                    ));
+                    ui.label(muted(if voice {
+                        t("Удалим только старые записи Riot Fix для голоса. Адреса самой игры не изменятся.", "Remove only Riot Fix’s old voice entries. Other game mappings stay unchanged.")
+                    } else {
+                        t("Удалим только отмеченные старые сетевые записи Riot Fix. Записи чата не изменятся.", "Remove only Riot Fix’s old marked network entries. Voice entries stay unchanged.")
+                    }));
+                }
+                if plan.manual_conflict {
+                    ui.label(
+                        RichText::new(t(
+                            "Останутся ручные записи. Они могут влиять на подключение.",
+                            "Manual mappings will remain and may affect the connection.",
+                        ))
+                        .color(WARN),
+                    );
+                }
+                if plan.count > 0 {
+                    ui.label(muted(t(
+                        "Сначала сохраним копию, затем обновим hosts и попробуем очистить кэш DNS. Понадобятся права администратора. Откат доступен до закрытия окна.",
+                        "A backup will be saved before editing hosts and attempting to clear the DNS cache. Requires administrator permission. Undo is available in this session.",
+                    )));
+                    self.confirmation(ui, t("Удалить эти записи", "Remove these entries"));
+                } else if ui.button(t("Назад", "Back")).clicked() {
+                    self.open_tools(Step::Menu);
+                }
+            }
+            Step::Choose => {
+                ui.label(muted(t(
+                    "Укажи папку своей установки Zapret, где находится каталог lists. На этом шаге файлы не изменятся.",
+                    "Select your Zapret installation folder containing the lists directory. This step doesn’t change any files.",
+                )));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.folder)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(r"C:\Zapret"),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t("Выбрать папку…", "Browse…")).clicked() {
+                        self.start_repair(ui.ctx(), move || {
+                            diagnostics::pick_folder()
+                                .map(Finished::Folder)
+                                .map_err(|_| {
+                                    t(
+                                        "Не удалось открыть выбор папки. Вставь путь вручную.",
+                                        "Couldn’t open the folder picker. Paste the path instead.",
+                                    )
+                                    .to_owned()
+                                })
+                        });
+                    }
+                    let dir = self.folder.trim().trim_matches('"');
+                    if ui
+                        .add_enabled(
+                            !dir.is_empty(),
+                            Button::new(t("Проверить список", "Inspect list")),
+                        )
+                        .clicked()
+                    {
+                        let path = PathBuf::from(dir);
+                        self.start_repair(ui.ctx(), move || {
+                            zapret_profile::preview(&path).map(Finished::LocalPlan)
+                        });
+                    }
+                    if ui.button(t("Назад", "Back")).clicked() {
+                        self.open_tools(Step::Menu);
+                    }
+                });
+            }
+            Step::Profile(plan) => {
+                show_path(ui, &plan.path);
+                if plan.count == 0 {
+                    ui.label(muted(t(
+                        "Отдельных строк Riot в исключениях нет. Ничего менять не нужно. Это не проверка запущенного профиля.",
+                        "No exact Riot exclusions found. No changes are needed here. This does not check the running profile.",
+                    )));
+                } else {
+                    ui.label(display(
+                        format!(
+                            "{}: {}",
+                            t("Строк к удалению", "Entries to remove"),
+                            plan.count
+                        ),
+                        16.,
+                    ));
+                    ui.label(muted(t(
+                        "Удалим из исключений только отдельные строки riotgames.com и riotcdn.net. Профиль сможет обрабатывать эти подключения. Копия сохранится рядом, откат доступен до закрытия окна. Это не проверка запущенного профиля.",
+                        "Only standalone riotgames.com and riotcdn.net entries will be removed from exclusions so this profile can handle those connections. A backup is saved alongside the list. Undo is available in this session. This does not check the running profile.",
+                    )));
+                    self.confirmation(ui, t("Изменить список", "Update list"));
+                }
+                if ui
+                    .button(t("Другая папка", "Choose another folder"))
+                    .clicked()
+                {
+                    self.open_tools(Step::Choose);
+                }
+            }
+            Step::UndoHosts => {
+                ui.label(muted(t(
+                    "Вернуть последнюю копию hosts и обновить кэш DNS? Нужны права администратора. Если после правки файл изменился, откат остановится.",
+                    "Restore the last hosts backup and refresh the DNS cache? Requires administrator permission. Undo stops if the file changed afterwards.",
+                )));
+                if let Some(receipt) = self.host_backups.last() {
+                    show_path(ui, &receipt.backup);
+                }
+                self.confirmation(ui, t("Восстановить hosts", "Restore hosts"));
+            }
+            Step::UndoProfile => {
+                ui.label(muted(t(
+                    "Восстановить предыдущий список Zapret? Если после правки файл изменился, откат остановится.",
+                    "Restore the previous Zapret list? Undo stops if the file changed afterwards.",
+                )));
+                if let Some(receipt) = self.profile_backups.last() {
+                    show_path(ui, &receipt.path);
+                }
+                self.confirmation(ui, t("Вернуть список", "Restore list"));
+            }
+            Step::Done(notice) => {
+                let status = match notice {
+                    Notice::Dns => t(
+                        "Кэш DNS очищен. Теперь повтори проверку.",
+                        "DNS cache cleared. Run the check again.",
+                    ),
+                    Notice::Network { undo: false, .. } => t(
+                        "Указанные записи удалены из hosts.",
+                        "Selected entries removed from hosts.",
+                    ),
+                    Notice::Network { undo: true, .. } => t(
+                        "Предыдущий hosts восстановлен.",
+                        "Previous hosts file restored.",
+                    ),
+                    Notice::Profile { undo: false } => t(
+                        "Список исключений изменён. Перезапусти выбранный профиль вручную и проверь вход в игру.",
+                        "Exclusions updated. Restart the selected profile manually and test sign-in.",
+                    ),
+                    Notice::Profile { undo: true } => t(
+                        "Список восстановлен. Перезапусти выбранный профиль вручную.",
+                        "List restored. Restart the selected profile manually.",
+                    ),
+                };
+                ui.label(display(status, 16.).color(MINT));
+                if let Notice::Network { refreshed, .. } = notice {
+                    ui.label(if *refreshed {
+                        muted(t("Кэш DNS очищен.", "DNS cache cleared."))
+                    } else {
+                        RichText::new(t(
+                            "Кэш DNS не очищен. Изменение файла сохранилось.",
+                            "DNS cache wasn’t cleared. The file edit was saved.",
+                        ))
+                        .color(WARN)
+                    });
+                    ui.label(muted(if voice {
+                        t(
+                            "Слышимость проверь в самой игре.",
+                            "Test voice chat in the game.",
+                        )
+                    } else {
+                        t(
+                            "Теперь проверь вход в игру.",
+                            "Now test sign-in in the game.",
+                        )
+                    }));
+                }
+                self.backup_rows(ui);
+                if ui.button(t("Другие действия", "More options")).clicked() {
+                    self.open_tools(Step::Menu);
+                }
+            }
+            Step::Error(reason) => {
+                ui.label(RichText::new(reason.as_str()).color(WARN));
+                self.backup_rows(ui);
+                if ui
+                    .button(t("К списку действий", "Back to options"))
+                    .clicked()
+                {
+                    self.open_tools(Step::Menu);
+                }
+            }
+            _ => {
+                if voice {
+                    ui.label(muted(t(
+                        "Не слышишь себя в кольцевой проверке? Проверь устройство ввода и доступ к микрофону в Windows.",
+                        "Can’t hear yourself in Loopback Test? Check Windows audio input and microphone permissions.",
+                    )));
+                    ui.horizontal_wrapped(|ui| {
+                        self.link(
+                            ui,
+                            t("Звук Windows", "Windows sound"),
+                            Resource::SoundSettings,
+                        );
+                        self.link(
+                            ui,
+                            t("Доступ к микрофону", "Microphone access"),
+                            Resource::MicSettings,
+                        );
+                    });
+                    ui.separator();
+                    ui.label(muted(t(
+                        "Если не удаётся войти в чат, проверь старый адрес голоса от Riot Fix в hosts. Без замены адресов игры.",
+                        "Can’t join voice? Look for an old Riot Fix voice override in hosts. Other game addresses won’t be changed.",
+                    )));
+                } else {
+                    ui.label(muted(t(
+                        "Используешь Zapret? Сначала проверь его список. Если раньше применял Riot Fix, проверь старые записи в hosts.",
+                        "Using Zapret? Check its list first. If you applied Riot Fix before, check for old hosts entries.",
+                    )));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if !voice
+                        && ui
+                            .button(t("Проверить Zapret…", "Inspect Zapret…"))
+                            .clicked()
+                    {
+                        self.open_tools(Step::Choose);
+                    }
+                    if ui
+                        .button(if voice {
+                            t("Проверить адрес чата", "Check voice override")
+                        } else {
+                            t("Проверить hosts", "Inspect hosts")
+                        })
+                        .clicked()
+                    {
+                        self.start_repair(ui.ctx(), move || {
+                            net_repair::preview(scope).map(Finished::NetworkPlan)
+                        });
+                    }
+                    if ui
+                        .button(t("Очистить кэш DNS…", "Clear DNS cache…"))
+                        .clicked()
+                    {
+                        self.open_tools(Step::Flush);
+                    }
+                });
+                self.backup_rows(ui);
+            }
+        }
+    }
+
+    fn repair_panel(&mut self, ui: &mut Ui, compact: bool) {
+        panel(SHELF, if compact { 13 } else { 16 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let Some(scope) = self.scope() else {
+                self.launch_help(ui);
+                return;
+            };
+            let open = !matches!(self.step, Step::Closed);
+            let name = match scope {
+                Scope::Connection => self.t("Ремонт сети", "Network repairs"),
+                Scope::Voice => self.t("Проблемы с голосом", "Voice troubleshooting"),
+            };
+            let badge = if self.repair_job.is_some() {
+                self.t("Идёт операция…", "Working…")
+            } else if scope == Scope::Voice {
+                self.t(
+                    "Микрофон, адрес чата, DNS",
+                    "Microphone, voice address, DNS",
+                )
+            } else {
+                "Zapret, hosts, DNS"
+            };
+            let mut toggle = Button::new(display(name, 16.).color(if open { MINT } else { INK }))
+                .frame_when_inactive(false)
+                .corner_radius(9);
+            let compact = compact || ui.available_width() < 565.;
+            if !compact {
+                toggle = toggle.right_text(muted(badge));
+            }
+            toggle = toggle
+                .right_text(display(if open { "−" } else { "+" }, 20.).color(MUTED))
+                .min_size(vec2(ui.available_width(), 35.));
+            let response = ui.add_enabled(!self.busy(), toggle);
+            if self.reveal_step {
+                response.scroll_to_me(Some(Align::TOP));
+                self.reveal_step = false;
+            }
+            if response.clicked() {
+                self.open_tools(if open { Step::Closed } else { Step::Menu });
+            }
+            if compact {
+                ui.label(muted(badge));
+            }
+            if self.repair_job.is_some() {
+                ui.label(muted(self.t(
+                    "Не закрывай Riot Fix до завершения операции. Если Windows запросит подтверждение, проверь действие.",
+                    "Keep Riot Fix open until this finishes. If Windows asks, review the request.",
+                )));
+            } else if open && self.diagnosis.is_none() {
+                ui.separator();
+                self.repair_content(ui, scope);
             }
         });
     }
@@ -703,10 +1393,14 @@ impl App {
                 "At launch we check GitHub Releases for Riot Fix only, not the game or Vanguard.",
             )));
             if let Update::Saved(path) = &self.update {
-                ui.label(self.t(
+                ui.label(if self.repair_job.is_some() {
+                    self.t("Прежде чем обновлять Riot Fix, дождись окончания операции.", "Wait for the current operation to finish before updating Riot Fix.")
+                } else {
+                    self.t(
                     "SHA-256 совпал с данными GitHub. Подпись издателя не проверялась. Закрой Riot Fix и запусти этот файл:",
                     "SHA-256 matched GitHub’s metadata. Publisher signature not checked. Close Riot Fix and run this file:",
-                ));
+                    )
+                });
                 ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).monospace()).selectable(true).wrap());
             }
             if let Update::Failed { downloading, detail } = &self.update {
@@ -747,6 +1441,12 @@ impl App {
     }
 
     fn render(&mut self, context: &egui::Context) {
+        // Keep the receiver alive through UAC and the final readback. A pending
+        // result can contain the only in-session undo receipt for a file edit.
+        if self.repair_job.is_some() && context.input(|i| i.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.reveal_step = true;
+        }
         self.poll(context);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG))
@@ -776,15 +1476,29 @@ impl App {
                                 ui.add_space(6.);
                                 self.card(ui, compact);
                                 ui.add_space(6.);
+                                let topic = self.topic;
+                                self.repair_panel(ui, compact);
+                                if self.topic != topic {
+                                    ui.scroll_to_rect(ui.min_rect(), Some(Align::TOP));
+                                }
+                                ui.add_space(6.);
                                 self.update_panel(ui, compact);
                                 if self.link_failed {
                                     ui.label(
                                         RichText::new(self.t(
-                                            "Не удалось открыть ссылку в браузере.",
-                                            "Couldn’t open the link in your browser.",
+                                            "Не удалось открыть выбранную страницу или настройки.",
+                                            "Couldn’t open the page or settings.",
                                         ))
                                         .color(WARN),
                                     );
+                                }
+                                // Keep keyboard focus visible even at minimum window height.
+                                if let Some(id) = ui.memory(|memory| memory.focused())
+                                    && let Some(control) = ui.ctx().read_response(id)
+                                    && control.layer_id == ui.layer_id()
+                                    && control.gained_focus()
+                                {
+                                    control.scroll_to_me(None);
                                 }
                             });
                     });
@@ -803,6 +1517,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn switching_topics_discards_pending_confirmation_and_van_help_is_passive() {
+        let mut app = App::new(true);
+        app.open_tools(Step::Flush);
+        app.select(Topic::Vanguard);
+        assert!(matches!(app.step, Step::Closed));
+        app.open_tools(Step::Van);
+        assert!(matches!(app.step, Step::Van));
+        assert!(app.scope().is_none() && !app.busy() && app.release_job.is_none());
+        app.select(Topic::Voice);
+        assert!(matches!(app.step, Step::Closed) && !app.reveal_step);
+    }
+
+    #[test]
+    fn pending_repair_prevents_close_and_overlapping_actions_until_receipt_arrives() {
+        let mut app = App::new(false);
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let (sender, receiver) = mpsc::channel();
+        app.repair_job = Some(Job(receiver));
+        app.report = Some(Report::Connection(ConnectionResult::Reachable));
+        app.select(Topic::Voice);
+        app.open_tools(Step::Choose);
+        assert!(app.topic == Topic::Connection && matches!(app.step, Step::Closed));
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let out = ctx.run(input, |ctx| app.render(ctx));
+        assert!(
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose))
+        );
+        assert!(app.busy() && app.diagnosis.is_none());
+        assert!(sender.send(Ok(Finished::Flushed)).is_ok());
+        app.poll(&ctx);
+        assert!(!app.busy() && app.report.is_none());
+        assert!(matches!(app.step, Step::Done(Notice::Dns)));
+    }
+
+    #[test]
+    fn lost_repair_job_releases_ui_without_claiming_success() {
+        let mut app = App::new(false);
+        app.update = Update::Current;
+        let (sender, receiver) = mpsc::channel();
+        app.repair_job = Some(Job(receiver));
+        drop(sender);
+        app.poll(&egui::Context::default());
+        assert!(matches!(app.step, Step::Error(_)) && !app.busy());
+        assert!(matches!(app.update, Update::Current));
+    }
+
+    #[test]
     fn changing_topic_discards_old_result_without_starting_an_action() {
         let mut app = App::new(true);
         assert!(app.report.is_none() && app.diagnosis.is_none());
@@ -811,7 +1582,7 @@ mod tests {
         app.select(Topic::Vanguard);
         assert!(app.report.is_none() && app.diagnosis.is_none());
         assert!(matches!(app.update, Update::Current));
-        app.report = Some(Report::Version(None));
+        app.report = Some(Report::Version(None, ServiceState::Unavailable));
         assert_eq!(app.overview().0, "Версия не определена");
         app.select(Topic::Voice);
         assert!(app.report.is_none() && app.diagnosis.is_none());

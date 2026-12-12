@@ -59,8 +59,15 @@ pub fn is_elevated() -> io::Result<bool> {
     Ok(status.TokenIsElevated != 0)
 }
 
-pub fn open_https(url: &str) -> io::Result<()> {
-    debug_assert!(url.starts_with("https://"));
+pub fn open_uri(url: &str) -> io::Result<()> {
+    if !url.starts_with("https://")
+        && !matches!(url, "ms-settings:sound" | "ms-settings:privacy-microphone")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unsupported URI",
+        ));
+    }
     let url = wide(OsStr::new(url));
     let code = unsafe {
         ShellExecuteW(
@@ -75,7 +82,71 @@ pub fn open_https(url: &str) -> io::Result<()> {
     if code > 32 {
         Ok(())
     } else {
-        Err(io::Error::other("Could not open the default browser"))
+        Err(io::Error::other("Could not open the selected link"))
+    }
+}
+
+pub fn pick_profile_folder() -> io::Result<Option<PathBuf>> {
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
+        SHGetPathFromIDListW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let title = wide(OsStr::new(crate::locale::text(
+        "Выбери папку установленного Zapret",
+        "Choose the installed Zapret folder",
+    )));
+    // The chooser runs on a worker; give it our foreground window as owner
+    // only if the process identity matches. The returned path is validated
+    // separately by the repair layer.
+    unsafe {
+        if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return Err(io::Error::other("Folder picker is unavailable"));
+        }
+        let foreground = GetForegroundWindow();
+        let mut pid = 0;
+        if !foreground.is_null() {
+            GetWindowThreadProcessId(foreground, &mut pid);
+        }
+        let mut display_name = [0u16; 260];
+        let browse = BROWSEINFOW {
+            hwndOwner: if pid == std::process::id() {
+                foreground
+            } else {
+                null_mut()
+            },
+            pszDisplayName: display_name.as_mut_ptr(),
+            lpszTitle: title.as_ptr(),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..Default::default()
+        };
+        let pidl = SHBrowseForFolderW(&browse);
+        if pidl.is_null() {
+            CoUninitialize();
+            return Ok(None);
+        }
+        let mut path = [0u16; 260];
+        let got_path = SHGetPathFromIDListW(pidl, path.as_mut_ptr()) != 0;
+        CoTaskMemFree(pidl.cast());
+        CoUninitialize();
+        if !got_path {
+            return Err(io::Error::other(
+                "Select a filesystem folder or paste its path",
+            ));
+        }
+        let count = path
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(path.len());
+        if count == 0 || count == path.len() {
+            return Err(io::Error::other("Invalid folder path"));
+        }
+        Ok(Some(PathBuf::from(OsString::from_wide(&path[..count]))))
     }
 }
 

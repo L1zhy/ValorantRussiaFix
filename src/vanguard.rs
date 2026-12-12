@@ -42,3 +42,96 @@ mod tests {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceState {
+    Running,
+    Stopped,
+    Transitional,
+    Paused,
+    Missing,
+    Unavailable,
+}
+
+// Win32 SERVICE_STATUS values; an unexpected value is ambiguous.
+fn service_status(result: Result<u32, ServiceLookupError>) -> ServiceState {
+    match result {
+        Ok(1) => ServiceState::Stopped,
+        Ok(4) => ServiceState::Running,
+        Ok(2 | 3 | 5 | 6) => ServiceState::Transitional,
+        Ok(7) => ServiceState::Paused,
+        Err(ServiceLookupError::Absent) => ServiceState::Missing,
+        Ok(_) | Err(ServiceLookupError::Unknown) => ServiceState::Unavailable,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ServiceLookupError {
+    Absent,
+    Unknown,
+}
+
+/// Point-in-time read of the official service. A stopped service may be
+/// configured to run on demand. No service is opened with write rights.
+#[cfg(windows)]
+pub fn service_state() -> ServiceState {
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, GetLastError};
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
+        SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_STATUS,
+    };
+    use windows_sys::core::w;
+    struct ServiceHandle(SC_HANDLE);
+    impl Drop for ServiceHandle {
+        fn drop(&mut self) {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+
+    let result = (|| unsafe {
+        let manager = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return Err(ServiceLookupError::Unknown);
+        }
+        let manager = ServiceHandle(manager);
+        let service = OpenServiceW(manager.0, w!("vgc"), SERVICE_QUERY_STATUS);
+        if service.is_null() {
+            return Err(if GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST {
+                ServiceLookupError::Absent
+            } else {
+                ServiceLookupError::Unknown
+            });
+        }
+        let service = ServiceHandle(service);
+        let mut status = SERVICE_STATUS::default();
+        if QueryServiceStatus(service.0, &mut status) == 0 {
+            return Err(ServiceLookupError::Unknown);
+        }
+        Ok(status.dwCurrentState)
+    })();
+    service_status(result)
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    #[test]
+    fn only_observed_service_states_are_reported() {
+        assert_eq!(service_status(Ok(1)), ServiceState::Stopped);
+        assert_eq!(service_status(Ok(4)), ServiceState::Running);
+        for pending in [2, 3, 5, 6] {
+            assert_eq!(service_status(Ok(pending)), ServiceState::Transitional);
+        }
+        assert_eq!(service_status(Ok(7)), ServiceState::Paused);
+        assert_eq!(service_status(Ok(0)), ServiceState::Unavailable);
+        assert_eq!(
+            service_status(Err(ServiceLookupError::Unknown)),
+            ServiceState::Unavailable
+        );
+        assert_eq!(
+            service_status(Err(ServiceLookupError::Absent)),
+            ServiceState::Missing
+        );
+    }
+}

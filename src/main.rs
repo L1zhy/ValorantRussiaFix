@@ -8,28 +8,38 @@ mod diagnostics;
 mod gui;
 mod locale;
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod net_repair;
+#[cfg(any(windows, test))]
 mod vanguard;
 mod voice_log;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod zapret_profile;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-const HELP_RU: &str = "Riot Fix — диагностика VALORANT без изменения системы
+const HELP_RU: &str = "Riot Fix — диагностика и подтверждаемый ремонт VALORANT
 
   riot-fix.exe                  Открыть утилиту
   riot-fix.exe --check          Проверить HTTPS-ответ Riot Client Config
   riot-fix.exe --voice-log      Посмотреть сводку из локального журнала
   riot-fix.exe --help           Показать справку
-  --lang ru|en                  Выбрать язык";
-const HELP_EN: &str = "Riot Fix — read-only VALORANT diagnostics
+  --lang ru|en                  Выбрать язык
+
+Ремонт сети и голоса подтверждается отдельно в окне Riot Fix.";
+const HELP_EN: &str = "Riot Fix — VALORANT diagnostics and confirmed repairs
 
   riot-fix.exe                  Open the app
   riot-fix.exe --check          Check the Riot Client Config HTTPS response
   riot-fix.exe --voice-log      Summarize the local VALORANT log
   riot-fix.exe --help           Show this help
-  --lang ru|en                  Choose language";
+  --lang ru|en                  Choose language
+
+Connection and voice repairs require separate confirmation in Riot Fix.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -83,6 +93,11 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Mode, ArgError> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Some(code) = net_repair::dispatch_helper() {
+        return ExitCode::from(code);
+    }
+
     use diagnostics::ConnectionResult;
     use locale::text;
     let mode = parse(std::env::args_os().skip(1));
@@ -153,8 +168,8 @@ fn main() -> ExitCode {
                     "Use --lang ru or --lang en once.",
                 ),
                 ArgError::Removed => text(
-                    "Эта команда убрана. Программа больше не меняет сеть и не перезапускает Riot Client.",
-                    "This command was removed. The app no longer changes network settings or restarts Riot Client.",
+                    "Эта команда убрана. Для ремонта используй окно Riot Fix: там видны изменения до применения.",
+                    "This command was removed. Open Riot Fix to preview and confirm supported repairs.",
                 ),
                 ArgError::Unknown => text(
                     "Неизвестный параметр. Справка: --help.",
