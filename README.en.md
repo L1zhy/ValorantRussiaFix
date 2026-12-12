@@ -1,39 +1,16 @@
 # Riot Fix
 
-Created by Lizhy. [Discord](https://discord.gg/pXTuzhABVx) · [Download for Windows x64](https://github.com/L1zhy/ValorantRussiaFix/releases/latest)
+[Русский](README.md) · Original author: [Lizhy](https://github.com/L1zhy).
 
-[Русский](README.md)
+An unofficial Windows utility for read-only VALORANT diagnostics. **If VALORANT launches and the problem is gone, leave it alone.** Riot Fix does not install Vanguard or modify Windows, network, or Riot Client settings. It does not undo changes made by previous versions.
 
-Riot Fix recovers Vanguard updates and helps diagnose VALORANT connectivity on Windows. Double-click `riot-fix.exe` to open a native Windows window without a console or PowerShell. Use the menu in the upper-right corner to change languages.
+- **Launch & updates:** check the official Riot service status under Connection or follow Riot's own [repair instructions](https://support.riotgames.com/en-us/riot/connectivity/riot-client-full-repair-tool) if there is an actual problem.
+- **Connection:** one anonymous HTTPS request to Riot Client Config. A positive result does not test sign-in, match servers, latency, or download speed.
+- **Voice chat:** use the in-game [Loopback Test](https://support.riotgames.com/en-us/valorant/gameplay/valorant-voice-chat-troubleshooting). The optional summary reads recent events locally, not audio. No raw log data is uploaded or shown. CLI status 0 only means a summary was obtained.
+- **Vanguard:** the optional local file version never determines whether an update is needed. Use Riot Client and [official VAN error help](https://support.riotgames.com/en-us/riot/performance/vanguard-error-codes).
 
-Riot Fix checks the Riot Client log at startup. If the Vanguard download stops progressing for two minutes or Riot Client reports an installation failure, Riot Fix downloads the required version from Riot, verifies the installer's signature, and requests administrator approval to install it. Close any running Riot game before recovery. Riot Fix verifies the new Vanguard version and opens Riot Client after installation.
+Run the portable x64 `riot-fix.exe` with ordinary user privileges. `--help`, `--check`, `--voice-log`, and `--lang ru|en` are available. Settings-changing legacy arguments no longer execute.
 
-Start with the quick check for access to the Riot Client Config API. Verify sign-in and game launch in Riot Client. Voice chat has its own check.
+The app checks [its stable GitHub Releases](https://github.com/L1zhy/ValorantRussiaFix/releases) separately from the game. Offered downloads are checked against GitHub's SHA-256 digest (not a publisher signature) and saved separately; they are not executed or applied automatically. Start a downloaded version yourself.
 
-If Riot Client opens to a blank gray window, close the game and click **Restart Riot Client** in Riot Fix. If the window can't connect to the local service, Riot Fix waits for the service to start and opens the window again.
-
-Applying changes requires administrator rights. The tool can change Zapret settings and the Windows `hosts` file. When it replaces an existing file, it saves a backup beside it. To undo a change, restore the corresponding backup. Restoring `hosts` requires administrator rights.
-
-If a VALORANT update downloads slowly, click **Fix download speed** under **Connection**. Riot Fix restarts the client and opens VALORANT so the patcher reconnects to the CDN. Downloaded files are kept.
-
-## Command line
-
-- `riot-fix.exe --check` checks access to the Riot Client Config API.
-- `riot-fix.exe --dry-run` finds Zapret installations and checks the network without writing files.
-- `riot-fix.exe --help` lists all commands.
-- `riot-fix.exe --restart-client` runs the same restart and connection check from the command line.
-
-- `riot-fix.exe --fix-download` reconnects VALORANT downloads to the CDN.
-
-Add `--lang en` or `--lang ru` to choose the console language.
-
-## Build
-
-You need Rust with edition 2024 support and the MSVC build tools. The app opens as a native Windows executable.
-
-```powershell
-cargo test --locked
-cargo build --release --locked
-```
-
-The executable is written to `target\release\riot-fix.exe`.
+Build with `cargo test --locked` and `cargo build --locked --release --target x86_64-pc-windows-msvc`. For each release, use the matching `vX.Y.Z` tag and upload the tested `riot-fix.exe` to that GitHub Release (stable, Windows x64). The Windows workflow builds and hashes the executable without publishing it.

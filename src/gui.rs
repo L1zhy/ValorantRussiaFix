@@ -1,22 +1,26 @@
-use crate::vanguard::{self, Diagnosis, Stage};
+use crate::{
+    app_update::{self, Release},
+    diagnostics::{self, ConnectionResult, Resource},
+    vanguard, voice_log,
+};
 use eframe::egui::{
-    self, Align, Color32, FontData, FontFamily, FontId, Frame, Layout, RichText, Stroke,
+    self, Align, Atom, Button, Color32, FontData, FontFamily, FontId, Frame, Layout, RichText,
+    Stroke, Ui, Vec2, vec2,
 };
 use std::io;
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-const BG: Color32 = Color32::from_rgb(16, 22, 25);
-const PANEL: Color32 = Color32::from_rgb(24, 33, 37);
-const LINE: Color32 = Color32::from_rgb(52, 68, 72);
-const INK: Color32 = Color32::from_rgb(239, 248, 246);
-const MUTED: Color32 = Color32::from_rgb(170, 189, 191);
-const MINT: Color32 = Color32::from_rgb(119, 234, 203);
-const WARN: Color32 = Color32::from_rgb(255, 191, 145);
+const BG: Color32 = Color32::from_rgb(12, 16, 23);
+const PANEL: Color32 = Color32::from_rgb(22, 30, 40);
+const SHELF: Color32 = Color32::from_rgb(17, 23, 33);
+const LINE: Color32 = Color32::from_rgb(46, 60, 74);
+const INK: Color32 = Color32::from_rgb(239, 246, 250);
+const MUTED: Color32 = Color32::from_rgb(168, 186, 201);
+const MINT: Color32 = Color32::from_rgb(104, 232, 198);
+const TINT: Color32 = Color32::from_rgb(24, 56, 57);
+const WARN: Color32 = Color32::from_rgb(255, 195, 141);
 
 pub fn run(language: Option<&str>) -> io::Result<()> {
     let ru = language.map_or_else(crate::locale::is_russian, |lang| lang == "ru");
@@ -24,15 +28,16 @@ pub fn run(language: Option<&str>) -> io::Result<()> {
         "Riot Fix",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([920.0, 680.0])
-                .with_min_inner_size([640.0, 560.0]),
+                .with_inner_size([820.0, 568.0])
+                .with_min_inner_size([360.0, 420.0]),
             centered: true,
             ..Default::default()
         },
         Box::new(move |context| {
             configure(&context.egui_ctx);
             let mut app = App::new(ru);
-            app.check(&context.egui_ctx, true);
+            // Startup checks only Riot Fix metadata. It never runs a game diagnosis.
+            app.refresh_release(&context.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -44,18 +49,21 @@ fn configure(context: &egui::Context) {
     visuals.override_text_color = Some(INK);
     visuals.panel_fill = BG;
     visuals.window_fill = PANEL;
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 44, 48);
-    visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 58, 61);
-    visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, MINT);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(49, 71, 71);
-    visuals.selection.bg_fill = Color32::from_rgb(48, 83, 78);
+    visuals.widgets.inactive.bg_fill = SHELF;
+    visuals.widgets.inactive.weak_bg_fill = SHELF;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
+    for state in [&mut visuals.widgets.hovered, &mut visuals.widgets.active] {
+        state.bg_fill = Color32::from_rgb(34, 48, 61);
+        state.weak_bg_fill = state.bg_fill;
+        state.bg_stroke = Stroke::new(1.0_f32, MINT);
+    }
+    visuals.selection.bg_fill = TINT;
+    visuals.selection.stroke = Stroke::new(1.5_f32, MINT);
+    visuals.hyperlink_color = MINT;
     context.set_visuals(visuals);
 
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let folder = std::path::PathBuf::from(root).join("Fonts");
+    let folder = PathBuf::from(root).join("Fonts");
     let mut fonts = egui::FontDefinitions::default();
     for (file, name, family) in [
         ("segoeui.ttf", "Segoe UI", FontFamily::Proportional),
@@ -73,100 +81,153 @@ fn configure(context: &egui::Context) {
     }
     context.set_fonts(fonts);
     context.style_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(9.0, 8.0);
-        style.spacing.button_padding = egui::vec2(11.0, 7.0);
+        style.spacing.item_spacing = vec2(10.0, 8.0);
+        style.spacing.button_padding = vec2(13.0, 8.0);
+        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
     });
 }
 
-fn display(text: &str, size: f32) -> RichText {
+fn display(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, FontFamily::Name("Display".into())))
 }
 
-fn surface() -> Frame {
+fn muted(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(14.5).color(MUTED)
+}
+
+fn panel(color: Color32, margin: i8) -> Frame {
     Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(12)
-        .inner_margin(20)
+        .fill(color)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(16)
+        .inner_margin(margin)
 }
 
-enum Event {
-    Diagnosis(Diagnosis),
-    Stage(Stage),
-    Recovered { reboot_required: bool },
-    Cancelled,
-    Finished { code: u32, output: String },
-    Failed(String),
-    UpdateFailed(String),
+// A distinct receiver for each operation. Only the matching receiver is consumed;
+// no polling loop, timer or child process runs while the app is idle.
+struct Job<T>(Receiver<T>);
+
+impl<T: Send + 'static> Job<T> {
+    fn start(ctx: &egui::Context, ru: bool, run: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new().spawn(move || {
+            crate::locale::set_worker_language(ru);
+            let _ = sender.send(run());
+            ctx.request_repaint();
+        });
+        Self(receiver)
+    }
+
+    fn poll(&self, ctx: &egui::Context, failure: T) -> Option<T> {
+        match self.0.try_recv() {
+            Ok(value) => Some(value),
+            Err(TryRecvError::Disconnected) => Some(failure),
+            Err(TryRecvError::Empty) => {
+                // Also wake up if the worker exits unexpectedly without sending.
+                ctx.request_repaint_after(Duration::from_secs(1));
+                None
+            }
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Quick,
-    Scan,
-    Apply,
-    Restart,
-    FixDownload,
-    VoiceLog,
-    VoiceCheck,
-    VoiceFix,
-    VoiceReset,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Topic {
+    Connection,
+    Voice,
+    Vanguard,
 }
 
-impl Action {
-    fn flag(self) -> &'static str {
+impl Topic {
+    const ALL: [Self; 3] = [Self::Connection, Self::Voice, Self::Vanguard];
+
+    fn check(self) -> Report {
         match self {
-            Self::Quick => "--check",
-            Self::Scan => "--dry-run",
-            Self::Apply => "--apply",
-            Self::Restart => "--restart-client",
-            Self::FixDownload => "--fix-download",
-            Self::VoiceLog => "--voice-log",
-            Self::VoiceCheck => "--voice-check",
-            Self::VoiceFix => "--voice-fix",
-            Self::VoiceReset => "--voice-reset",
+            Self::Connection => Report::Connection(diagnostics::check_connection()),
+            Self::Voice => Report::Voice(voice_log::summary().map_err(|error| error.kind())),
+            Self::Vanguard => Report::Version(vanguard::local_version()),
         }
     }
 
-    fn admin(self) -> bool {
-        matches!(self, Self::Apply | Self::VoiceFix | Self::VoiceReset)
+    fn draw(self, painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+        let point = |x, y| center + vec2(x, y);
+        let pen = Stroke::new(1.6_f32, color);
+        match self {
+            Self::Connection => {
+                painter.circle_stroke(center, 8.0, pen);
+                painter.line_segment([point(-8., 0.), point(8., 0.)], pen);
+                painter.add(egui::Shape::ellipse_stroke(center, vec2(3.4, 8.0), pen));
+            }
+            Self::Voice => {
+                for (i, h) in [2., 5., 8., 4., 1.5].into_iter().enumerate() {
+                    let x = (i as f32 - 2.) * 3.8;
+                    painter.line_segment([point(x, -h), point(x, h)], pen);
+                }
+            }
+            Self::Vanguard => {
+                let outline = [
+                    (0., -8.),
+                    (7., -5.),
+                    (7., 1.),
+                    (5., 5.),
+                    (0., 8.),
+                    (-5., 5.),
+                    (-7., 1.),
+                    (-7., -5.),
+                ]
+                .map(|(x, y)| point(x, y));
+                painter.add(egui::Shape::closed_line(outline.to_vec(), pen));
+                painter.line_segment([point(0., -4.), point(0., 4.)], pen);
+            }
+        }
     }
+}
+
+enum Report {
+    Connection(ConnectionResult),
+    Voice(Result<String, io::ErrorKind>),
+    Version(Option<String>),
+    Failed,
+}
+
+// The application updater is intentionally separate from all VALORANT results.
+enum Update {
+    Checking,
+    Current,
+    Available(Release),
+    Downloading,
+    Saved(PathBuf),
+    Failed {
+        downloading: bool,
+        detail: Option<(bool, String)>,
+    },
 }
 
 struct App {
     ru: bool,
-    worker: Option<Receiver<Event>>,
-    diagnosis: Option<Diagnosis>,
-    stage: Option<Stage>,
-    target: Option<String>,
-    recovery: Option<Arc<AtomicU8>>,
-    auto_retry: bool,
-    next_check: Instant,
-    cancelled: bool,
-    reboot_required: Option<bool>,
-    update_error: Option<String>,
-    journal: String,
-    action_caption: Option<&'static str>,
-    journal_code: Option<u32>,
+    topic: Topic,
+    report: Option<Report>,
+    diagnosis: Option<Job<Report>>,
+    update: Update,
+    release_job: Option<Job<Update>>,
+    expanded: bool,
+    link_failed: bool,
+    copied: Option<Instant>,
 }
 
 impl App {
     fn new(ru: bool) -> Self {
         Self {
             ru,
-            worker: None,
+            topic: Topic::Connection,
+            report: None,
             diagnosis: None,
-            stage: None,
-            target: None,
-            recovery: None,
-            auto_retry: true,
-            next_check: Instant::now(),
-            cancelled: false,
-            reboot_required: None,
-            update_error: None,
-            journal: String::new(),
-            action_caption: None,
-            journal_code: None,
+            update: Update::Checking,
+            release_job: None,
+            expanded: false,
+            link_failed: false,
+            copied: None,
         }
     }
 
@@ -174,616 +235,649 @@ impl App {
         if self.ru { ru } else { en }
     }
 
-    fn spawn(
-        &mut self,
-        context: &egui::Context,
-        task: impl FnOnce(&dyn Fn(Event)) + Send + 'static,
-    ) {
-        let (sender, receiver) = mpsc::channel();
-        self.worker = Some(receiver);
-        let context = context.clone();
-        std::thread::spawn(move || task(&|event| send(&sender, &context, event)));
+    fn select(&mut self, topic: Topic) {
+        if self.topic != topic && self.diagnosis.is_none() {
+            self.topic = topic;
+            self.report = None;
+            self.link_failed = false;
+        }
     }
 
-    fn check(&mut self, context: &egui::Context, repair: bool) {
-        self.diagnosis = None;
-        self.update_error = None;
-        self.reboot_required = None;
-        self.stage = None;
-        self.target = None;
-        self.cancelled = false;
-        self.next_check = Instant::now() + Duration::from_secs(15);
-        let control = Arc::new(AtomicU8::new(0));
-        self.recovery = repair.then(|| Arc::clone(&control));
+    fn diagnose(&mut self, ctx: &egui::Context) {
+        if self.diagnosis.is_some() {
+            return;
+        }
+        let topic = self.topic;
+        self.report = None;
+        self.link_failed = false;
+        self.diagnosis = Some(Job::start(ctx, self.ru, move || topic.check()));
+    }
+
+    fn refresh_release(&mut self, ctx: &egui::Context) {
+        if self.release_job.is_some() {
+            return;
+        }
+        self.update = Update::Checking;
+        self.copied = None;
         let ru = self.ru;
-        self.spawn(context, move |send| {
-            crate::locale::set_worker_language(ru);
-            let result = (|| -> io::Result<()> {
-                let diagnosis = vanguard::diagnose()?;
-                send(Event::Diagnosis(diagnosis));
-                if repair && let Diagnosis::Stalled(version) = diagnosis {
-                    let mut last_progress = None;
-                    let reboot_required = vanguard::recover(version, |stage| {
-                        if matches!(stage, Stage::Install)
-                            && control
-                                .compare_exchange(0, 2, Ordering::Relaxed, Ordering::Relaxed)
-                                .is_err()
-                        {
-                            return false;
-                        }
-                        if control.load(Ordering::Relaxed) == 1 {
-                            return false;
-                        }
-                        if let Stage::Download {
-                            fraction, bytes, ..
-                        } = stage
-                        {
-                            let progress = ((fraction * 1000.0) as u32, bytes / 1_048_576);
-                            if last_progress == Some(progress) {
-                                return true;
-                            }
-                            last_progress = Some(progress);
-                        }
-                        send(Event::Stage(stage));
-                        true
-                    })?;
-                    send(Event::Recovered { reboot_required });
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                if error.kind() == io::ErrorKind::Interrupted {
-                    send(Event::Cancelled);
-                } else {
-                    send(Event::UpdateFailed(error.to_string()));
-                }
-            }
-        });
+        self.release_job = Some(Job::start(ctx, ru, move || match app_update::check() {
+            Ok(Some(release)) => Update::Available(release),
+            Ok(None) => Update::Current,
+            Err(reason) => Update::Failed {
+                downloading: false,
+                detail: Some((ru, reason)),
+            },
+        }));
     }
 
-    fn tool(&mut self, context: &egui::Context, action: Action, caption: &'static str) {
-        self.action_caption = Some(caption);
-        self.journal.clear();
-        self.journal_code = None;
-        let language = self.t("ru", "en");
-        self.spawn(context, move |send| {
-            let result = (|| -> io::Result<Event> {
-                let executable = std::env::current_exe()?;
-                let args = [action.flag(), "--no-pause", "--lang", language];
-                if action.admin() && !crate::windows::is_elevated()? {
-                    let code = crate::windows::run_elevated(&executable, &args)?;
-                    return Ok(Event::Finished {
-                        code,
-                        output: String::new(),
-                    });
-                }
-                let result = Command::new(executable)
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .creation_flags(0x08000000)
-                    .output()?;
-                let mut output = String::from_utf8_lossy(&result.stdout).into_owned();
-                output.push_str(&String::from_utf8_lossy(&result.stderr));
-                Ok(Event::Finished {
-                    code: result.status.code().unwrap_or(1) as u32,
-                    output,
-                })
-            })();
-            send(result.unwrap_or_else(|error| Event::Failed(error.to_string())));
-        });
-    }
-
-    fn receive(&mut self) {
-        while let Some(worker) = &self.worker {
-            match worker.try_recv() {
-                Ok(Event::Diagnosis(state)) => {
-                    self.diagnosis = Some(state);
-                    self.target = match state {
-                        Diagnosis::Stalled(version)
-                        | Diagnosis::Updating(version)
-                        | Diagnosis::Current(version) => Some(vanguard::display_version(version)),
-                        Diagnosis::NoEvidence => None,
-                    };
-                }
-                Ok(Event::Stage(stage)) => self.stage = Some(stage),
-                Ok(Event::Recovered { reboot_required }) => {
-                    self.reboot_required = Some(reboot_required);
-                    self.stage = None;
-                }
-                Ok(Event::Cancelled) => {
-                    self.cancelled = true;
-                    self.stage = None;
-                }
-                Ok(Event::Finished { code, output }) => {
-                    self.journal = output;
-                    self.journal_code = Some(code);
-                }
-                Ok(Event::UpdateFailed(error)) => {
-                    self.update_error = Some(error);
-                    self.stage = None;
-                }
-                Ok(Event::Failed(error)) => {
-                    self.journal = error;
-                    self.journal_code = Some(1);
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.worker = None;
-                    self.recovery = None;
-                }
-            }
-        }
-    }
-
-    fn update_card(&mut self, ui: &mut egui::Ui) {
-        surface().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("RIOT VANGUARD")
-                        .monospace()
-                        .color(MINT)
-                        .size(12.0),
-                );
-                if let Some(target) = &self.target {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::new()
-                            .fill(Color32::from_rgb(33, 52, 53))
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin::symmetric(9, 4))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(target).monospace().color(MINT).size(12.0));
-                            });
-                    });
-                }
-            });
-            let (title, detail, color) = self.update_text();
-            ui.add_space(3.0);
-            ui.label(display(title, 31.0));
-            ui.label(RichText::new(detail).size(14.0).color(color));
-            if let Some(error) = &self.update_error {
-                ui.label(RichText::new(error).color(WARN));
-            }
-            ui.add_space(10.0);
-            if matches!(
-                self.diagnosis,
-                Some(Diagnosis::Stalled(_) | Diagnosis::Updating(_))
-            ) {
-                self.track(ui);
-            }
-            ui.add_space(8.0);
-            let ready = self.worker.is_none();
-            let can_repair = matches!(self.diagnosis, Some(Diagnosis::Stalled(_)))
-                && self.reboot_required.is_none();
-            ui.horizontal_wrapped(|ui| {
-                if can_repair {
-                    let button = egui::Button::new(
-                        display(self.t("Восстановить обновление", "Recover update"), 15.0)
-                            .color(BG),
-                    )
-                    .fill(MINT)
-                    .min_size(egui::vec2(200.0, 39.0))
-                    .corner_radius(7);
-                    if ui.add_enabled(ready, button).clicked() {
-                        self.action_caption = None;
-                        self.check(ui.ctx(), true);
-                    }
-                }
-                if self
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|state| state.load(Ordering::Relaxed) == 0)
-                    && matches!(self.stage, Some(Stage::Download { .. } | Stage::Verify))
-                    && ui.button(self.t("Отменить", "Cancel")).clicked()
-                    && let Some(state) = &self.recovery
-                    && state
-                        .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    self.auto_retry = false;
-                }
-                let check = self.t("Проверить статус", "Check status");
-                let button = if can_repair {
-                    egui::Button::new(check)
-                } else {
-                    egui::Button::new(display(check, 14.0).color(BG)).fill(MINT)
-                }
-                .min_size(egui::vec2(144.0, 39.0))
-                .corner_radius(7);
-                if ui.add_enabled(ready, button).clicked() {
-                    self.action_caption = None;
-                    self.check(ui.ctx(), false);
-                }
-                if can_repair && ready {
-                    ui.label(
-                        RichText::new(self.t(
-                            "Понадобятся права администратора",
-                            "Requires administrator approval",
-                        ))
-                        .size(12.0)
-                        .color(MUTED),
-                    );
-                }
-            });
-        });
-    }
-
-    fn update_text(&self) -> (&'static str, String, Color32) {
-        let t = |ru, en| self.t(ru, en);
-        if self.cancelled {
-            return (
-                t("Восстановление остановлено", "Recovery cancelled"),
-                t(
-                    "Запусти восстановление ещё раз, когда будешь готов.",
-                    "Run recovery again when ready.",
-                )
-                .into(),
-                MUTED,
-            );
-        }
-        if self.update_error.is_some() {
-            return (
-                t(
-                    "Проверка или восстановление не завершились",
-                    "Update recovery did not finish",
-                ),
-                t(
-                    "Устрани причину и проверь статус ещё раз.",
-                    "Resolve the issue and check again.",
-                )
-                .into(),
-                WARN,
-            );
-        }
-        if let Some(reboot_required) = self.reboot_required {
-            return (
-                t("Vanguard обновлён", "Vanguard is updated"),
-                if reboot_required {
-                    t(
-                        "Перезагрузи компьютер, чтобы завершить обновление.",
-                        "Restart the computer to complete the update.",
-                    )
-                } else {
-                    t(
-                        "Версия подтверждена. Riot Client запущен заново.",
-                        "Version verified. Riot Client was relaunched.",
-                    )
-                }
-                .into(),
-                MINT,
-            );
-        }
-        if let Some(stage) = &self.stage {
-            let (title, detail) = match stage {
-                Stage::Download { bytes, total, .. } => {
-                    let downloaded = bytes / 1_048_576;
-                    let size = total / 1_048_576;
-                    (
-                        t("Скачиваем Vanguard", "Downloading Vanguard"),
-                        if *total > 0 {
-                            format!("{downloaded} / {size} {}", t("МБ", "MB"))
-                        } else {
-                            format!("{downloaded} {}", t("МБ", "MB"))
-                        },
-                    )
-                }
-                Stage::Verify => (
-                    t("Проверяем установщик", "Verifying installer"),
-                    t(
-                        "Проверяем цифровую подпись Riot Games.",
-                        "Checking the Riot Games digital signature.",
-                    )
-                    .into(),
-                ),
-                Stage::Install => (
-                    t("Устанавливаем Vanguard", "Installing Vanguard"),
-                    t(
-                        "Подтверди запрос Windows, если он появится.",
-                        "Confirm the Windows prompt if it appears.",
-                    )
-                    .into(),
-                ),
-                Stage::Restart => (
-                    t("Открываем Riot Client", "Opening Riot Client"),
-                    t(
-                        "Перезапускаем клиент после установки.",
-                        "Relaunching the client after installation.",
-                    )
-                    .into(),
-                ),
-            };
-            return (title, detail, MINT);
-        }
-        let (title, detail, color) = match self.diagnosis {
-            Some(Diagnosis::Current(_)) => (
-                t("Vanguard актуален", "Vanguard is up to date"),
-                t(
-                    "В журнале Riot нет незавершённого обновления.",
-                    "The Riot log has no pending update.",
-                ),
-                MINT,
-            ),
-            Some(Diagnosis::NoEvidence) => (
-                t("Обновление не обнаружено", "No update detected"),
-                t(
-                    "Если VALORANT завис на обновлении, открой Riot Client и повтори проверку.",
-                    "If VALORANT is stuck updating, open Riot Client and check again.",
-                ),
-                MUTED,
-            ),
-            Some(Diagnosis::Updating(_)) => (
-                t(
-                    "Riot Client обновляет Vanguard",
-                    "Riot Client is updating Vanguard",
-                ),
-                t(
-                    "Riot Fix проверит, движется ли загрузка.",
-                    "Riot Fix will check whether the update is progressing.",
-                ),
-                MUTED,
-            ),
-            Some(Diagnosis::Stalled(_)) => (
-                t("Обновление Vanguard зависло", "Vanguard update is stuck"),
-                t(
-                    "Riot Fix скачает нужную версию с серверов Riot и установит её.",
-                    "Riot Fix can download the required version from Riot and install it.",
-                ),
-                WARN,
-            ),
-            None => (
-                t("Проверяем обновление", "Checking for a stuck update"),
-                t(
-                    "Читаем последнее состояние Vanguard в журнале Riot.",
-                    "Reading the last Vanguard status in the Riot log.",
-                ),
-                MUTED,
-            ),
-        };
-        (title, detail.into(), color)
-    }
-
-    fn track(&self, ui: &mut egui::Ui) {
-        let position = match &self.stage {
-            Some(Stage::Download { fraction, .. }) => *fraction,
-            Some(Stage::Verify) => 1.5,
-            Some(Stage::Install) => 2.5,
-            Some(Stage::Restart) => 3.5,
-            None if self.reboot_required.is_some() => 4.0,
-            None => 0.0,
-        };
-        ui.columns(4, |columns| {
-            for (index, (column, caption)) in columns
-                .iter_mut()
-                .zip([
-                    self.t("Загрузка", "Download"),
-                    self.t("Подпись", "Signature"),
-                    self.t("Установка", "Install"),
-                    self.t("Запуск клиента", "Relaunch"),
-                ])
-                .enumerate()
-            {
-                let fraction = (position - index as f32).clamp(0.0, 1.0);
-                column.spacing_mut().item_spacing.y = 4.0;
-                column.add(egui::ProgressBar::new(fraction).desired_height(5.0).fill(
-                    if fraction > 0.0 {
-                        MINT
-                    } else {
-                        Color32::TRANSPARENT
-                    },
-                ));
-                column.label(RichText::new(caption).size(11.5).color(if fraction > 0.0 {
-                    MINT
-                } else {
-                    MUTED
-                }));
-            }
-        });
-    }
-
-    fn tools(&mut self, ui: &mut egui::Ui) {
-        let connection = [
-            (
-                Action::Quick,
-                self.t("Проверить Riot", "Check Riot connection"),
-            ),
-            (
-                Action::Scan,
-                self.t("Диагностика сети и Zapret", "Check network and Zapret"),
-            ),
-            (
-                Action::Apply,
-                self.t("Применить сетевой фикс", "Apply connection fix"),
-            ),
-            (
-                Action::Restart,
-                self.t("Перезапустить Riot Client", "Restart Riot Client"),
-            ),
-            (
-                Action::FixDownload,
-                self.t("Исправить скорость скачивания", "Fix download speed"),
-            ),
-        ];
-        let voice = [
-            (
-                Action::VoiceLog,
-                self.t("Проверить ошибки войса", "Check voice errors"),
-            ),
-            (
-                Action::VoiceCheck,
-                self.t("Проверить голосовой маршрут", "Check voice route"),
-            ),
-            (
-                Action::VoiceFix,
-                self.t("Применить фикс голоса", "Apply voice fix"),
-            ),
-            (
-                Action::VoiceReset,
-                self.t("Отменить фикс голоса", "Undo voice fix"),
-            ),
-        ];
-        ui.columns(2, |columns| {
-            self.tool_card(
-                &mut columns[0],
-                self.t("Подключение", "Connection"),
-                &connection,
-            );
-            self.tool_card(
-                &mut columns[1],
-                self.t("Голосовой чат", "Voice chat"),
-                &voice,
-            );
-        });
-    }
-
-    fn tool_card(&mut self, ui: &mut egui::Ui, title: &str, actions: &[(Action, &'static str)]) {
-        surface().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(199.0);
-            ui.label(display(title, 20.0));
-            ui.add_space(2.0);
-            for &(action, caption) in actions {
-                let button = egui::Button::new(RichText::new(caption).size(13.5))
-                    .min_size(egui::vec2(ui.available_width(), 32.0));
-                let mut response = ui.add_enabled(self.worker.is_none(), button);
-                if matches!(action, Action::FixDownload) {
-                    response = response.on_hover_text(self.t(
-                        "Перезапускает Riot Client и открывает VALORANT, чтобы патчер заново подключился к CDN.",
-                        "Restarts Riot Client and opens VALORANT so the patcher reconnects to the CDN.",
-                    ));
-                }
-                if response.clicked() {
-                    self.tool(ui.ctx(), action, caption);
-                }
-            }
-        });
-    }
-
-    fn journal(&self, ui: &mut egui::Ui) {
-        let Some(caption) = self.action_caption else {
+    fn download_release(&mut self, ctx: &egui::Context) {
+        let Update::Available(release) = &self.update else {
             return;
         };
-        surface().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(display(caption, 17.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.worker.is_some() {
-                        ui.spinner();
-                    }
-                    if let Some(code) = self.journal_code {
-                        let (caption, color) = match code {
-                            0 => (self.t("Готово", "Done"), MINT),
-                            2 => (self.t("Есть предупреждения", "Warnings"), WARN),
-                            _ => (self.t("Ошибка", "Failed"), WARN),
-                        };
-                        ui.label(RichText::new(caption).color(color));
-                    }
-                    if !self.journal.is_empty() && ui.button(self.t("Копировать", "Copy")).clicked()
-                    {
-                        ui.ctx().copy_text(self.journal.clone());
+        let release = release.clone();
+        self.update = Update::Downloading;
+        let ru = self.ru;
+        self.release_job = Some(Job::start(
+            ctx,
+            self.ru,
+            move || match app_update::download(&release) {
+                Ok(path) => Update::Saved(path),
+                Err(reason) => Update::Failed {
+                    downloading: true,
+                    detail: Some((ru, reason)),
+                },
+            },
+        ));
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.diagnosis
+            && let Some(result) = job.poll(ctx, Report::Failed)
+        {
+            self.diagnosis = None;
+            self.report = Some(result);
+        }
+        let downloading = matches!(self.update, Update::Downloading);
+        if let Some(job) = &self.release_job
+            && let Some(result) = job.poll(
+                ctx,
+                Update::Failed {
+                    downloading,
+                    detail: None,
+                },
+            )
+        {
+            self.release_job = None;
+            if matches!(result, Update::Available(_)) {
+                self.expanded = true;
+            }
+            self.update = result;
+        }
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let (mark, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+            ui.painter().rect_filled(mark, 12, TINT);
+            let trace = [
+                (-13., 1.),
+                (-7., 1.),
+                (-2., -9.),
+                (4., 8.),
+                (8., -1.),
+                (13., -1.),
+            ]
+            .map(|(x, y)| mark.center() + vec2(x, y));
+            ui.painter().add(egui::Shape::line(
+                trace.to_vec(),
+                Stroke::new(2.4_f32, MINT),
+            ));
+            ui.label(display("Riot Fix", 24.0));
+            if ui.available_width() > 385. {
+                ui.label(muted(
+                    self.t(" /   Диагностика VALORANT", " /   VALORANT diagnostics"),
+                ));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(self.diagnosis.is_none(), |ui| {
+                    ui.spacing_mut().button_padding.y = 5.;
+                    let before = self.ru;
+                    egui::ComboBox::from_id_salt("language")
+                        .selected_text(display(self.t("Русский", "English"), 14.0))
+                        .width(106.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.ru, true, "Русский");
+                            ui.selectable_value(&mut self.ru, false, "English");
+                        });
+                    // Never relabel a localized log summary as another language.
+                    if before != self.ru && matches!(self.report, Some(Report::Voice(Ok(_)))) {
+                        self.report = None;
                     }
                 });
             });
-            if !self.journal.is_empty() {
-                egui::ScrollArea::vertical()
-                    .max_height(175.0)
-                    .id_salt("journal")
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(self.journal.trim()).monospace().color(MUTED),
-                            )
-                            .selectable(true),
-                        );
-                    });
+        });
+    }
+
+    fn topics(&mut self, ui: &mut Ui) {
+        let wide = ui.available_width() >= 553.0;
+        let size = if wide {
+            (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.
+        } else {
+            ui.available_width()
+        };
+        let layout = if wide {
+            Layout::left_to_right(Align::Center)
+        } else {
+            Layout::top_down(Align::Min)
+        };
+        let ready = self.diagnosis.is_none();
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 42.), layout, |ui| {
+            if !ready {
+                ui.disable();
+            }
+            for topic in Topic::ALL {
+                let selected = self.topic == topic;
+                let name = match topic {
+                    Topic::Connection => self.t("Подключение", "Connection"),
+                    Topic::Voice => self.t("Голосовой чат", "Voice chat"),
+                    Topic::Vanguard => "Vanguard",
+                };
+                let color = if selected { MINT } else { MUTED };
+                let id = ui.next_auto_id();
+                let icon = Atom::custom(id, vec2(23., 18.));
+                let button = Button::new((icon, display(name, 15.).color(color)))
+                    .selected(selected)
+                    .corner_radius(10)
+                    .min_size(vec2(size, 43.));
+                let item = button.atom_ui(ui);
+                if let Some(rect) = item.rect(id) {
+                    topic.draw(ui.painter(), rect.center() - vec2(2.5, 0.), color);
+                }
+                if item.response.clicked() {
+                    self.select(topic);
+                }
             }
         });
     }
-}
 
-fn send(sender: &Sender<Event>, context: &egui::Context, event: Event) {
-    let _ = sender.send(event);
-    context.request_repaint();
-}
-
-impl eframe::App for App {
-    fn update(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
-        self.receive();
-        if self.worker.is_none()
-            && self.auto_retry
-            && matches!(self.diagnosis, Some(Diagnosis::Updating(_)))
-        {
-            if Instant::now() >= self.next_check {
-                self.check(context, true);
-            } else {
-                context.request_repaint_after(
-                    self.next_check.saturating_duration_since(Instant::now()),
-                );
-            }
+    fn overview(&self) -> (&'static str, &'static str, Color32) {
+        let t = |a, b| self.t(a, b);
+        if self.diagnosis.is_some() {
+            return (
+                t("Идёт проверка…", "Checking…"),
+                t(
+                    "Настройки останутся без изменений.",
+                    "No settings will be changed.",
+                ),
+                MUTED,
+            );
         }
-        if self.worker.is_some() {
-            context.request_repaint_after(Duration::from_millis(150));
-            if self.recovery.is_some() && context.input(|input| input.viewport().close_requested())
-            {
-                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if let Some(state) = &self.recovery {
-                    let _ = state.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
-                    self.auto_retry = false;
+        match &self.report {
+            None => match self.topic {
+                Topic::Connection => (
+                    t("Есть ли связь с Riot?", "Can you reach Riot?"),
+                    t(
+                        "Проверим, отвечает ли сервис настроек Riot Client.\nНастройки не меняем. Пинг в матче не измеряем.",
+                        "Check whether the Riot Client configuration service responds.\nNo settings changes or in-game ping tests.",
+                    ),
+                    MUTED,
+                ),
+                Topic::Voice => (
+                    t("Не слышно команду?", "Trouble with team voice?"),
+                    t(
+                        "Посмотрим, были ли ошибки микрофона и входа в чат в последнем журнале VALORANT. Сам журнал никуда не отправляется.",
+                        "Look for microphone and chat connection errors in the latest VALORANT log. The log stays on your PC.",
+                    ),
+                    MUTED,
+                ),
+                Topic::Vanguard => (
+                    t("Нужно ли обновление?", "Do you need an update?"),
+                    t(
+                        "Если в Riot Client доступна кнопка «Играть» и нет ошибки, ничего делать не нужно. Здесь можно посмотреть версию файла на ПК.",
+                        "If Riot Client shows Play and no error, there’s nothing to do here. You can check the local file version below.",
+                    ),
+                    MUTED,
+                ),
+            },
+            Some(Report::Connection(ConnectionResult::Reachable)) => (
+                t("Сервис Riot отвечает", "Riot service responded"),
+                t(
+                    "Попробуй войти в игру через Riot Client. Если ошибка осталась, проверь статус сервисов Riot в своём регионе.",
+                    "Try signing in through Riot Client. If the problem persists, check Riot’s service status in your region.",
+                ),
+                MINT,
+            ),
+            Some(Report::Connection(ConnectionResult::HttpStatus(_))) => (
+                t("Неожиданный ответ Riot", "Unexpected Riot response"),
+                t(
+                    "Проверь статус сервисов Riot и повтори проверку позже. По одному ответу нельзя судить о состоянии игры.",
+                    "Check Riot’s service status and try again later. One response does not establish whether the game is working.",
+                ),
+                WARN,
+            ),
+            Some(Report::Connection(ConnectionResult::Unavailable)) => (
+                t("Нет ответа от сервиса", "No response from the service"),
+                t(
+                    "Проверь подключение к интернету и статус сервисов Riot. Это не означает, что требуется обновление игры.",
+                    "Check your internet connection and Riot’s service status. This result doesn’t mean you need a game update.",
+                ),
+                WARN,
+            ),
+            Some(Report::Voice(Ok(_))) => (
+                t("Что записано в журнале", "What the log shows"),
+                t(
+                    "В игре открой «Настройки» → «Аудио» → «Голосовой чат» и включи «Кольцевую проверку».",
+                    "In VALORANT, go to Settings → Audio → Voice Chat and turn on Loopback Test.",
+                ),
+                MUTED,
+            ),
+            Some(Report::Voice(Err(io::ErrorKind::NotFound))) => (
+                t("Журнал не найден", "Log not found"),
+                t(
+                    "Открой VALORANT, попробуй войти в голосовой чат и проверь ещё раз.",
+                    "Open VALORANT, try joining a voice channel and check again.",
+                ),
+                WARN,
+            ),
+            Some(Report::Voice(Err(_))) => (
+                t("Журнал недоступен", "Couldn’t read the log"),
+                t(
+                    "Попробуй ещё раз после выхода из игры. Пока данных о голосовом чате нет.",
+                    "Try again after closing the game. No voice information is available yet.",
+                ),
+                WARN,
+            ),
+            Some(Report::Version(Some(_))) => (
+                t("Версия файла Vanguard", "Vanguard file version"),
+                t(
+                    "Это версия на твоём ПК. Нужна ли установка, определяет Riot Client. Riot Fix не скачивает и не устанавливает Vanguard.",
+                    "This is the version on this PC. Riot Client decides if an update is required. Riot Fix never downloads or installs Vanguard.",
+                ),
+                MUTED,
+            ),
+            Some(Report::Version(None)) => (
+                t("Версия не определена", "Version unknown"),
+                t(
+                    "Это не признак ошибки. Ориентируйся на сообщение в Riot Client. Если игра запускается, ничего менять не нужно.",
+                    "This doesn’t imply a problem. Follow the prompts in Riot Client. If the game launches, no changes are needed.",
+                ),
+                MUTED,
+            ),
+            Some(Report::Failed) => (
+                t("Проверка прервалась", "Check interrupted"),
+                t(
+                    "Попробуй запустить проверку ещё раз.",
+                    "Try running the check again.",
+                ),
+                WARN,
+            ),
+        }
+    }
+
+    fn action(&self) -> &'static str {
+        if self.report.is_some() {
+            return self.t("Проверить ещё раз", "Check again");
+        }
+        match self.topic {
+            Topic::Connection => self.t("Проверить связь", "Check connection"),
+            Topic::Voice => self.t("Проверить журнал", "Check log"),
+            Topic::Vanguard => self.t("Узнать версию", "Check local version"),
+        }
+    }
+
+    fn link(&mut self, ui: &mut Ui, name: &'static str, resource: Resource) {
+        let button = Button::new(display(format!("{name}  ↗"), 14.).color(MUTED))
+            .frame_when_inactive(false)
+            .corner_radius(8)
+            .min_size(vec2(0., 37.));
+        if ui.add(button).clicked() {
+            crate::locale::set_worker_language(self.ru);
+            self.link_failed = diagnostics::open_resource(resource).is_err();
+        }
+    }
+
+    // Decorative, static topic badge. It never simulates telemetry or progress.
+    fn emblem(&self, ui: &Ui, center: egui::Pos2) {
+        let painter = ui.painter();
+        let dim = Color32::from_rgb(44, 71, 79);
+        let edge = Stroke::new(1.0_f32, dim);
+        for row in -4i32..=4 {
+            for column in -5i32..=5 {
+                if row * row + column * column > 16 {
+                    painter.circle_filled(
+                        center + vec2(column as f32 * 15., row as f32 * 15.),
+                        1.2,
+                        dim,
+                    );
                 }
             }
         }
+        painter.circle_stroke(center, 61., edge);
+        painter.circle_stroke(center, 44., edge);
+        painter.circle_filled(center, 30., TINT);
+        painter.circle_stroke(
+            center,
+            30.,
+            Stroke::new(1.0_f32, Color32::from_rgb(43, 101, 96)),
+        );
+        for (x, y) in [(0.8, -0.6), (-0.8, 0.6)] {
+            let at = center + vec2(x, y) * 44.;
+            painter.circle_filled(at, 5., TINT);
+            painter.circle_filled(at, 2.5, MINT);
+        }
+        self.topic.draw(painter, center, MINT);
+    }
+
+    fn card(&mut self, ui: &mut Ui, compact: bool) {
+        panel(PANEL, if compact { 16 } else { 24 }).show(ui, |ui| {
+            let width = ui.available_width();
+            if width >= 628. && !matches!(self.report, Some(Report::Voice(Ok(_)))) {
+                ui.set_min_height(153.);
+                self.emblem(ui, ui.max_rect().right_top() + vec2(-83., 76.));
+                ui.set_width(width - 187.);
+            }
+            let (title, body, tone) = self.overview();
+            let caption = match self.topic {
+                Topic::Connection => "RIOT CLIENT  /  HTTPS",
+                Topic::Voice => "VALORANT  /  SHOOTERGAME.LOG",
+                Topic::Vanguard => "VANGUARD  /  WINDOWS",
+            };
+            ui.label(RichText::new(caption).monospace().size(12.).color(tone));
+            ui.add_space(1.);
+            ui.label(display(title, if compact { 23. } else { 29. }));
+            match &self.report {
+                Some(Report::Version(Some(version))) => {
+                    ui.label(RichText::new(version).monospace().size(20.).color(MINT));
+                }
+                Some(Report::Connection(ConnectionResult::HttpStatus(code))) => {
+                    ui.label(
+                        RichText::new(format!("HTTP {code}"))
+                            .monospace()
+                            .color(WARN),
+                    );
+                }
+                Some(Report::Voice(Ok(summary))) => {
+                    Frame::new()
+                        .fill(SHELF)
+                        .corner_radius(9)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(RichText::new(summary.as_str()).size(14.))
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                        });
+                }
+                _ => {}
+            }
+            ui.add(egui::Label::new(muted(body)).wrap());
+            ui.add_space(14.);
+            ui.set_width(width);
+            if self.diagnosis.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    let button = Button::new(display(self.action(), 15.5).color(BG))
+                        .min_size(vec2(181., 43.))
+                        .fill(MINT)
+                        .corner_radius(10);
+                    let response = ui.add(button);
+                    if response.hovered() || response.has_focus() {
+                        ui.painter().rect_stroke(
+                            response.rect.expand(3.),
+                            12,
+                            Stroke::new(1.5_f32, MINT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if response.clicked() {
+                        self.diagnose(ui.ctx());
+                    }
+                    let (label, resource) = match self.topic {
+                        Topic::Connection => {
+                            (self.t("Статус Riot", "Riot status"), Resource::RiotStatus)
+                        }
+                        Topic::Voice => {
+                            (self.t("Помощь с чатом", "Voice help"), Resource::RiotVoice)
+                        }
+                        Topic::Vanguard => (
+                            self.t("Помощь Riot", "Vanguard help"),
+                            Resource::RiotVanguard,
+                        ),
+                    };
+                    self.link(ui, label, resource);
+                    if matches!(self.report, Some(Report::Connection(_))) {
+                        self.link(
+                            ui,
+                            self.t("Инструкция Riot", "Riot repair guide"),
+                            Resource::RiotRepair,
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    fn update_panel(&mut self, ui: &mut Ui, compact: bool) {
+        let t = |a, b| if self.ru { a } else { b };
+        let caption = match &self.update {
+            Update::Checking => t("Проверяем GitHub…", "Checking GitHub…").into(),
+            Update::Current => t("Обновлений нет", "Up to date").into(),
+            Update::Available(r) => format!("{} v{}", t("Доступна", "Available"), r.version),
+            Update::Downloading => t("Скачиваем Riot Fix…", "Downloading Riot Fix…").into(),
+            Update::Saved(_) => t("Файл сохранён", "File saved").into(),
+            Update::Failed {
+                downloading: false, ..
+            } => t("Нет данных о версии", "Version check unavailable").into(),
+            Update::Failed {
+                downloading: true, ..
+            } => t("Файл не получен", "Download failed").into(),
+        };
+        let attention = matches!(&self.update, Update::Available(_) | Update::Saved(_));
+        panel(SHELF, 14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let label = format!("{}  v{}", self.t("Обновления Riot Fix","Riot Fix updates"), app_update::CURRENT);
+            let indicator = if self.expanded { "−" } else { "+" };
+            let compact = compact || ui.available_width() < 575. || caption.len()>39;
+            let mut button = Button::new(display(label, 15.)).frame_when_inactive(false).corner_radius(9);
+            let summary = display(caption, 14.).color(if attention { MINT } else { MUTED });
+            if !compact {
+                button = button.right_text(summary.clone());
+            }
+            button = button.right_text(display(indicator, 19.).color(MUTED)).min_size(vec2(ui.available_width(), 34.));
+            let response = ui.add(button);
+            if response.clicked() {
+                self.expanded = !self.expanded;
+                if self.expanded {response.scroll_to_me(Some(Align::TOP));}
+                self.link_failed = false;
+            }
+            if compact {
+                ui.label(summary);
+            }
+            if !self.expanded {
+                return;
+            }
+            ui.separator();
+            ui.label(muted(self.t(
+                "При запуске проверяем в GitHub Releases только версию Riot Fix, не игры и не Vanguard.",
+                "At launch we check GitHub Releases for Riot Fix only, not the game or Vanguard.",
+            )));
+            if let Update::Saved(path) = &self.update {
+                ui.label(self.t(
+                    "SHA-256 совпал с данными GitHub. Подпись издателя не проверялась. Закрой Riot Fix и запусти этот файл:",
+                    "SHA-256 matched GitHub’s metadata. Publisher signature not checked. Close Riot Fix and run this file:",
+                ));
+                ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).monospace()).selectable(true).wrap());
+            }
+            if let Update::Failed { downloading, detail } = &self.update {
+                ui.label(RichText::new(if let Some((ru, reason)) = detail && *ru == self.ru {reason.as_str()} else if *downloading {
+                    self.t("Не удалось скачать или проверить файл. Текущая версия не менялась.", "Could not download or verify the file. The current version is unchanged.")
+                } else {
+                    self.t("Проверить версию не удалось. Диагностика игры доступна.", "Version check failed. Game diagnostics remain available.")
+                }).color(WARN));
+            }
+            ui.horizontal_wrapped(|ui| {
+                match &self.update {
+                    Update::Checking | Update::Downloading => {}
+                    Update::Available(release) => {
+                        let mb = release.bytes as f64 / 1_048_576.;
+                        let label = format!("{}  ·  {:.1} {}", self.t("Скачать Riot Fix", "Download Riot Fix"), mb, self.t("МБ", "MB"));
+                        if ui.button(label).clicked() {
+                            self.download_release(ui.ctx());
+                        }
+                    }
+                    Update::Current | Update::Failed { .. } => {
+                        if ui.button(self.t("Проверить версию", "Check version")).clicked() {
+                            self.refresh_release(ui.ctx());
+                        }
+                    }
+                    Update::Saved(path) => {
+                        let done = self.copied.is_some_and(|time| time.elapsed() < Duration::from_secs(2));
+                        let label = if done { self.t("Путь скопирован", "Path copied") } else { self.t("Копировать путь", "Copy path") };
+                        if ui.button(label).clicked() {
+                            ui.ctx().copy_text(path.to_string_lossy().to_string());
+                            self.copied = Some(Instant::now());
+                            ui.ctx().request_repaint_after(Duration::from_secs(2));
+                        }
+                    }
+                }
+                self.link(ui, "GitHub Releases", Resource::AppReleases);
+            });
+        });
+    }
+
+    fn render(&mut self, context: &egui::Context) {
+        self.poll(context);
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(26))
+            .frame(Frame::new().fill(BG))
             .show(context, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (mark, _) = ui
-                                .allocate_exact_size(egui::vec2(43.0, 43.0), egui::Sense::hover());
-                            ui.painter()
-                                .rect_filled(mark, 9, Color32::from_rgb(33, 52, 53));
-                            let center = mark.center();
-                            let trace = [
-                                (-13.0, 2.0),
-                                (-7.0, 2.0),
-                                (-2.0, -8.0),
-                                (4.0, 8.0),
-                                (9.0, -2.0),
-                                (14.0, -2.0),
-                            ]
-                            .map(|(x, y)| center + egui::vec2(x, y));
-                            ui.painter()
-                                .add(egui::Shape::line(trace.to_vec(), Stroke::new(2.5, MINT)));
-                            ui.vertical(|ui| {
-                                ui.label(display("Riot Fix", 31.0));
-                                ui.label(
-                                    RichText::new(self.t(
-                                        "Обновления и подключение VALORANT",
-                                        "VALORANT updates and connectivity",
-                                    ))
-                                    .color(MUTED),
-                                );
+                        let width = ui.available_width();
+                        let margin =
+                            ((width - 804.) / 2.).clamp(if width < 550. { 14. } else { 28. }, 125.);
+                        let compact = width < 570.;
+                        Frame::new()
+                            .inner_margin(egui::Margin::symmetric(
+                                margin as i8,
+                                if compact { 16 } else { 23 },
+                            ))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                self.header(ui);
+                                ui.add_space(if compact { 9. } else { 15. });
+                                ui.label(display(
+                                    self.t("С чем нужна помощь?", "What do you need help with?"),
+                                    if compact { 21. } else { 25. },
+                                ));
+                                ui.add_space(3.);
+                                self.topics(ui);
+                                ui.add_space(6.);
+                                self.card(ui, compact);
+                                ui.add_space(6.);
+                                self.update_panel(ui, compact);
+                                if self.link_failed {
+                                    ui.label(
+                                        RichText::new(self.t(
+                                            "Не удалось открыть ссылку в браузере.",
+                                            "Couldn’t open the link in your browser.",
+                                        ))
+                                        .color(WARN),
+                                    );
+                                }
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_enabled_ui(self.worker.is_none(), |ui| {
-                                    egui::ComboBox::from_id_salt("language")
-                                        .selected_text(self.t("Русский", "English"))
-                                        .width(93.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut self.ru, true, "Русский");
-                                            ui.selectable_value(&mut self.ru, false, "English");
-                                        });
-                                });
-                            });
-                        });
-                        ui.add_space(12.0);
-                        self.update_card(ui);
-                        ui.add_space(8.0);
-                        self.tools(ui);
-                        ui.add_space(8.0);
-                        self.journal(ui);
                     });
             });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
+        self.render(context);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_topic_discards_old_result_without_starting_an_action() {
+        let mut app = App::new(true);
+        assert!(app.report.is_none() && app.diagnosis.is_none());
+        app.update = Update::Current;
+        app.report = Some(Report::Connection(ConnectionResult::Reachable));
+        app.select(Topic::Vanguard);
+        assert!(app.report.is_none() && app.diagnosis.is_none());
+        assert!(matches!(app.update, Update::Current));
+        app.report = Some(Report::Version(None));
+        assert_eq!(app.overview().0, "Версия не определена");
+        app.select(Topic::Voice);
+        assert!(app.report.is_none() && app.diagnosis.is_none());
+    }
+
+    #[test]
+    fn lost_update_job_cannot_change_or_block_a_diagnosis() {
+        let mut app = App::new(false);
+        let (sender, receiver) = mpsc::channel();
+        app.release_job = Some(Job(receiver));
+        drop(sender);
+        app.report = Some(Report::Connection(ConnectionResult::HttpStatus(429)));
+        app.poll(&egui::Context::default());
+        assert!(app.release_job.is_none());
+        assert!(matches!(
+            app.update,
+            Update::Failed {
+                downloading: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            app.report,
+            Some(Report::Connection(ConnectionResult::HttpStatus(429)))
+        ));
+    }
+
+    #[test]
+    fn keyboard_can_switch_topic_without_running_a_check() {
+        for width in [360., 820.] {
+            let mut app = App::new(true);
+            let ctx = egui::Context::default();
+            configure(&ctx);
+            let mut frame = |key: Option<egui::Key>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 640.),
+                    )),
+                    events: key
+                        .into_iter()
+                        .map(|key| egui::Event::Key {
+                            key,
+                            physical_key: Some(key),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.topics(ui));
+                });
+            };
+
+            frame(None);
+            // Connection, then voice. Use only the topic strip to avoid platform-specific scroll bar focus.
+            for _ in 0..2 {
+                frame(Some(egui::Key::Tab));
+
+                frame(None);
+            }
+            frame(Some(egui::Key::Enter));
+            assert!(app.topic == Topic::Voice);
+            assert!(app.report.is_none() && app.diagnosis.is_none() && app.release_job.is_none());
+        }
     }
 }
